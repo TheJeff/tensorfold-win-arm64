@@ -544,15 +544,20 @@ pub const App = struct {
     }
 
     fn fieldRect(i: usize) Rect {
-        const x = 24 + @as(f32, @floatFromInt(i % 2)) * 154;
+        // Two 150px columns with an 8px gutter: 24..174 and 182..332. At 146/154 the
+        // block stopped at 324 while the rail content ends at 332, so the BIND row
+        // below it overhung the grid by 8px on the right.
+        const x = 24 + @as(f32, @floatFromInt(i % 2)) * 158;
         const y = 632 + @as(f32, @floatFromInt(i / 2)) * 64;
-        return .{ .x = x, .y = y, .w = 146, .h = 56 };
+        return .{ .x = x, .y = y, .w = 150, .h = 56 };
     }
 
     /// The bind-address row under the launch fields: checked launches with
     /// --host 0.0.0.0 instead of 127.0.0.1 (the {host} placeholder's source).
     fn bindRect() Rect {
-        return .{ .x = 24, .y = 754, .w = 308, .h = 22 };
+        // 8px below the last field row (752), 28 tall: at y=754/h=22 it was glued to
+        // the fields and half their height, reading as a stray strip rather than a row.
+        return .{ .x = 24, .y = 760, .w = 308, .h = 28 };
     }
 
     /// Rescan sits in the MODELS header: same function paints it and hit-tests it.
@@ -1139,15 +1144,20 @@ pub const App = struct {
             const on = m.profile.bind_all;
             const hot = app.hover == .bind_toggle;
             p.panel(bd.x, bd.y, bd.w, bd.h, 6, if (hot or on) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (on) theme.alpha(theme.pal.violet, 180) else if (hot) theme.pal.line_hi else theme.pal.line, null);
-            p.panel(bd.x + 10, bd.y + 4, 14, 14, 3, if (on) theme.alpha(theme.pal.violet, 230) else theme.pal.panel_sunk, theme.pal.panel_sunk, theme.pal.line, null);
+            // Checkbox sits on the same 12px inset as a field's label, so the row's first
+            // mark lines up with PORT, LANES, CONTEXT and CACHE above it.
+            const box_y = bd.y + (bd.h - 14) / 2;
+            p.panel(bd.x + 12, box_y, 14, 14, 3, if (on) theme.alpha(theme.pal.violet, 230) else theme.pal.panel_sunk, theme.pal.panel_sunk, theme.pal.line, null);
             if (on) {
-                p.line(bd.x + 13, bd.y + 11, bd.x + 16, bd.y + 14, theme.pal.on_accent, 2);
-                p.line(bd.x + 16, bd.y + 14, bd.x + 22, bd.y + 6, theme.pal.on_accent, 2);
+                p.line(bd.x + 15, box_y + 7, bd.x + 18, box_y + 10, theme.pal.on_accent, 2);
+                p.line(bd.x + 18, box_y + 10, bd.x + 24, box_y + 2, theme.pal.on_accent, 2);
             }
-            p.text("BIND 0.0.0.0", .ui_label, if (on) theme.pal.violet else theme.pal.text_mute, bd.x + 34, p.textCapTopIn(.ui_label, bd.y, bd.h));
+            // The label names the toggle, the right-hand value names the resulting
+            // address: "BIND 0.0.0.0 … 0.0.0.0" said the same thing twice.
+            p.text("BIND ALL INTERFACES", .ui_label, if (on) theme.pal.violet else theme.pal.text_mute, bd.x + 36, p.textCapTopIn(.ui_label, bd.y, bd.h));
             var host_buf: [16]u8 = undefined;
             const host = std.fmt.bufPrint(&host_buf, "{s}", .{if (on) "0.0.0.0" else "127.0.0.1"}) catch "";
-            p.textRight(host, .mono, if (on) theme.pal.violet else theme.pal.text_dim, bd.x + bd.w - 10, p.textCapTopIn(.mono, bd.y, bd.h));
+            p.textRight(host, .mono, if (on) theme.pal.violet else theme.pal.text_dim, bd.x + bd.w - 12, p.textCapTopIn(.mono, bd.y, bd.h));
         }
 
         // Footer: only the case no other element covers. An attached server is
@@ -1155,7 +1165,7 @@ pub const App = struct {
         // its empty-state sentence; a fifth "monitoring external server" here was the
         // duplicate this pass is meant to remove.
         if (app.attached_port == null and app.server != null) {
-            p.text("server started by this GUI", .ui_small, theme.pal.text_mute, 26, 832);
+            p.text("server started by this GUI", .ui_small, theme.pal.text_mute, 26, 800);
         }
         // idle draws nothing: the state already appears once, in the log's empty state
 
