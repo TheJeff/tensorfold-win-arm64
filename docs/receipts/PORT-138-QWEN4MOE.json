@@ -1,0 +1,16 @@
+{
+  "done": true,
+  "exe": "C:/Projects/tensorfold-win-arm64/tensorfold/zig-out-v138/native/bin/tensorfold-native.exe",
+  "commits": [
+    "bac4f57f44d3247b9189411feecd5b14f306b591",
+    "d4c7499ce972749a56f56cdb6528795dcff151bd"
+  ],
+  "built_at": "2026-12-04T09:47:10-05:00",
+  "gates": "docs/receipts/host-gates-138-qwen4moe.log",
+  "capabilities": "capabilities --json: \"qwen4_exp\": [\"mlx-q4g32\", \"modelopt-mixed\", \"tfq3\"] (canonical family; qwen4_moe/qwen4_moe_text/qwen4_moe_vision canonicalize to it). info models/Qwen4-35B-A3B-NVFP4: family: Qwen3.8 Flash Next (qwen4_exp) | format: modelopt mixed precision (FP8, MXFP8, NVFP4) | weights: 42.54 GiB (45681339297 bytes) | memory floor: 44.54 GiB (weights plus a 2.00 GiB runtime margin). Stock v138 and live v127 refuse: 'no registered Zig family serves model_type qwen4_moe'.",
+  "gates_ok": true,
+  "gates_detail": "3/3: test-codec-diagnostics-host, test-qwen-vision-weights-host (17 passed; 0 skipped; 0 failed), check-native-cuda-host; GATES OK",
+  "model_info": "models/Qwen4-35B-A3B-NVFP4 (model_type qwen4_moe) -> family: Qwen3.8 Flash Next (qwen4_exp), format: modelopt mixed precision (FP8, MXFP8, NVFP4), weights: 42.54 GiB, memory floor: 44.54 GiB",
+  "deferred": "mia 0005 video wiring (fcedfdeca): git apply and 3-way both conflict on families/flashnext/cuda_images.zig and vision/qwen_cuda_media.zig (churned v1.2.7->v1.3.8 contexts); deferred, does not block qwen4_moe serving",
+  "known_prefailing": "test-tfq3-host KR135.15 (symlink containment) fails identically at fd228088c in this tree (environmental Windows realpath behavior); not a host gate"
+}
