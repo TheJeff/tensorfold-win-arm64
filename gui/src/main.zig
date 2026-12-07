@@ -258,6 +258,7 @@ pub fn main(init: std.process.Init) !void {
     var skin: []const u8 = "";
     var open_settings = false;
     var open_menu = false;
+    var select_index: ?usize = null;
     var plan_index: ?usize = null;
     var plan_out: []const u8 = "";
     for (argv, 0..) |arg, i| {
@@ -277,6 +278,8 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--menu")) {
             // open the model selector's dropdown for a --shot capture
             open_menu = true;
+        } else if (std.mem.eql(u8, arg, "--select")) {
+            if (i + 1 < argv.len) select_index = std.fmt.parseInt(usize, argv[i + 1], 10) catch null;
         } else if (std.mem.eql(u8, arg, "--plan")) {
             if (i + 1 < argv.len) plan_index = std.fmt.parseInt(usize, argv[i + 1], 10) catch null;
         } else if (std.mem.eql(u8, arg, "--plan-out")) {
@@ -331,8 +334,9 @@ pub fn main(init: std.process.Init) !void {
     const exe_default = std.fmt.allocPrint(a, "{s}/tensorfold/zig-out-v127/native/bin/tensorfold-native.exe", .{root}) catch "";
     const exe = models.configuredExe(io, a, root, exe_default);
     var app = try app_mod.App.init(init.gpa, io, root, exe, init.environ_map);
-    // what the binary on disk is, so the header can name it before anything is served
-    app.engine_version = serve.engineVersion(io, init.gpa, exe, root, init.environ_map);
+    // What the SELECTED model's engine on disk is, so the header can name it before
+    // anything is served; re-probed whenever the selection moves to another engine.
+    app.refreshEngineVersion();
 
     // before the headless --shot path, so skins apply to captures too
     if (skin.len > 0) {
@@ -348,6 +352,15 @@ pub fn main(init: std.process.Init) !void {
         }
     } else if (attach_port) |port| {
         _ = app.attach(port);
+    }
+    // --select lands after attach/load: both of those set the selection themselves
+    // (attach picks the first model on the port, which an auto-assigned port can
+    // steal from the configured one), so an explicit --select wins.
+    if (select_index) |idx| {
+        if (idx < app.cat.models.len) {
+            app.selected = idx;
+            app.refreshEngineVersion();
+        }
     }
 
     if (shot) {

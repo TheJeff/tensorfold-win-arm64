@@ -462,9 +462,12 @@ pub fn load(io: std.Io, a: std.mem.Allocator, root: []const u8, exe: []const u8,
         if (best) |i| m.drafter = drafters.items[i].dir;
     }
 
-    // defaults before the config overlay: unique ports, Bolt recipe env
+    // defaults before the config overlay: family recipes (ports are assigned AFTER the
+    // overlay -- an index-based 8082+i default can land exactly on a configured model's
+    // port, and attach matches by port, so a collision binds the wrong model).
     for (models.items, 0..) |*m, i| {
-        m.profile.port = @intCast(8082 + i);
+        _ = i;
+        m.profile.port = 0;
         if (lowerContains(util.basename(m.dir), "bolt")) {
             m.profile.parallel = 4;
             m.profile.context = 131072;
@@ -496,6 +499,28 @@ pub fn load(io: std.Io, a: std.mem.Allocator, root: []const u8, exe: []const u8,
     }
 
     applyConfig(a, io, root, models.items);
+
+    // Ports for models the config does not cover (still 0): unique among themselves and
+    // clear of every configured port, so an unconfigured folder never steals a live port.
+    {
+        var next: u16 = 8082;
+        for (models.items) |*m| {
+            if (m.profile.port != 0) continue;
+            while (next < 65535) {
+                var taken = false;
+                for (models.items) |*o| {
+                    if (o != m and o.profile.port == next) {
+                        taken = true;
+                        break;
+                    }
+                }
+                if (!taken) break;
+                next += 1;
+            }
+            m.profile.port = next;
+            next += 1;
+        }
+    }
 
     const cfg_exists = blk: {
         var d = std.Io.Dir.openDirAbsolute(io, root, .{}) catch break :blk false;

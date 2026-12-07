@@ -103,6 +103,11 @@ pub const App = struct {
     log_path: []const u8 = "",
     /// The engine binary's own version, probed once from `<exe> --version` ("1.2.6").
     engine_version: []const u8 = "",
+    /// The exe the engine_version badge was probed from (fixed buffers, so no arena
+    /// reset can dangle them): re-probed only when the selected model's engine changes.
+    ver_exe_buf: [512]u8 = undefined,
+    ver_exe_len: usize = 0,
+    ver_val_buf: [64]u8 = undefined,
     status_buf: [160]u8 = undefined,
     status_len: usize = 0,
     status_color: theme.Color = theme.ultraviolet.text_mute,
@@ -185,6 +190,25 @@ pub const App = struct {
         return &app.cat.models[app.selected];
     }
 
+    /// Re-probe the engine version badge for the engine the SELECTED model would launch
+    /// (its own exe pin, else the catalog's). With per-model engine pinning the badge must
+    /// follow the selection, or every pinned model shows the catalog install's version.
+    /// Skips the spawn when the engine is the one already probed.
+    pub fn refreshEngineVersion(app: *App) void {
+        const m = app.currentModel() orelse return;
+        const exe = if (m.exe.len > 0) m.exe else app.cat.exe;
+        if (exe.len == 0 or exe.len > app.ver_exe_buf.len) return;
+        if (app.ver_exe_len == exe.len and std.mem.eql(u8, exe, app.ver_exe_buf[0..app.ver_exe_len])) return;
+        var fba_buf: [512]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+        const v = serve.engineVersion(app.io, fba.allocator(), exe, app.cat.root, app.parent_env);
+        if (v.len == 0 or v.len > app.ver_val_buf.len) return;
+        @memcpy(app.ver_exe_buf[0..exe.len], exe);
+        app.ver_exe_len = exe.len;
+        @memcpy(app.ver_val_buf[0..v.len], v);
+        app.engine_version = app.ver_val_buf[0..v.len];
+    }
+
     pub fn servingIndex(app: *const App) ?usize {
         if (app.server) |s| return s.model_index;
         if (app.attached_port) |port| {
@@ -202,6 +226,7 @@ pub const App = struct {
         for (app.cat.models, 0..) |m, i| if (m.profile.port == port) {
             app.selected = i;
         };
+        app.refreshEngineVersion();
         app.history.clear();
         app.snap = .{};
         app.snap_ok = false;
@@ -231,6 +256,7 @@ pub const App = struct {
     }
 
     pub fn loadSelected(app: *App) void {
+        app.refreshEngineVersion();
         const m = app.currentModel() orelse return;
         if (app.server != null) {
             app.stopServer();
@@ -315,6 +341,8 @@ pub const App = struct {
         _ = app.cat_arena.reset(.retain_capacity);
         app.cat = models.load(app.io, app.cat_arena.allocator(), root, exe, app.parent_env);
         if (app.selected >= app.cat.models.len) app.selected = 0;
+        app.ver_exe_len = 0; // the catalog was reloaded; force a re-probe
+        app.refreshEngineVersion();
         app.setStatus("model folder rescanned", theme.pal.text_mute);
     }
 
@@ -573,6 +601,7 @@ pub const App = struct {
             .minimize => _ = w.ShowWindow(app.hwnd, w.SW_MINIMIZE),
             .load => {
                 app.selected = hit.index;
+                app.refreshEngineVersion();
                 app.loadSelected();
             },
             .unload => app.stopServer(),
@@ -582,6 +611,7 @@ pub const App = struct {
                 app.selected = hit.index;
                 app.editing = null;
                 app.menu_open = false; // a row pick selects and closes the list
+                app.refreshEngineVersion();
             },
             .model_menu => app.menu_open = !app.menu_open,
             .edit_port, .edit_parallel, .edit_context, .edit_cache => {
