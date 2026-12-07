@@ -1,0 +1,17 @@
+{
+  "done": true,
+  "exe": "C:/Projects/tensorfold-win-arm64/tensorfold/zig-out-v138/native/bin/tensorfold-native.exe",
+  "commits": [
+    "1cb9aa92d389ea67d1f1f360e49f956363b68aef port(138) qwen4 moe tfq5: upstream PR #6286 (cbab8b759)"
+  ],
+  "built_at": "2026-12-04T15:13:43Z",
+  "gates": "docs/receipts/host-gates-138-qwen4-tfqultra.log",
+  "info": "family: Qwen3.8 Flash Next (qwen4_exp)\nformat: full precision\nweights: 8.67 GiB (9306718592 bytes)\nmemory floor: 10.67 GiB (weights plus a 2.00 GiB runtime margin)",
+  "upstream_pr": 6286,
+  "upstream_head": "cbab8b7590b9521612a24eb54676b1ce2eee073f",
+  "branch": "win-arm64/v1.3.8",
+  "gates_result": "GATES OK (7/7: codec-diagnostics, qwen-vision-weights, check-native-cuda, qwen4-cuda-bodies compiling contract_qwen4_moe.zig, cuda-tfq5-host routed staging, contract-images-host 42 Qwen4 launches, qwen4-host packed admission)",
+  "model_dir": "C:/Projects/tensorfold-win-arm64/models/Qwen4-35B-A3B-TFQ-Ultra",
+  "info_log": "docs/receipts/info-138-qwen4-tfqultra.log",
+  "build_log": "docs/receipts/build-138-qwen4-tfqultra.log"
+}

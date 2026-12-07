@@ -13,7 +13,7 @@ pub const EnvVar = struct { key: []const u8, value: []const u8 };
 /// not a rebuild of the GUI.
 pub const default_argv = [_][]const u8{
     "serve",              "{dir}",              "--name",             "{name}",
-    "--host",             "127.0.0.1",          "--port",             "{port}",
+    "--host",             "{host}",             "--port",             "{port}",
     "--parallel",         "{parallel}",         "--context",          "{context}",
     "--prompt-cache-gib", "{cache_gib}",        "--dashboard",        "--metrics-open",
     "{extra_args}",
@@ -26,6 +26,8 @@ pub const Profile = struct {
     parallel: u32 = 4,
     context: u32 = 131072,
     cache_gib: u32 = 4,
+    /// Launch with --host 0.0.0.0 instead of 127.0.0.1 (LAN/tailnet exposure).
+    bind_all: bool = false,
     env: []const EnvVar = &.{},
     extra_args: []const []const u8 = &.{},
     /// Empty means "use the catalog template". Set it to give one model its own command.
@@ -40,6 +42,9 @@ pub const Model = struct {
     bytes: u64 = 0,
     shards: u32 = 0,
     drafter: []const u8 = "",
+    /// Empty means "the catalog's exe". Set per model when a checkpoint needs its own
+    /// engine install (e.g. a port branch like zig-out-v138-fitq beside zig-out-v127).
+    exe: []const u8 = "",
     profile: Profile = .{},
 };
 
@@ -257,8 +262,9 @@ fn scanDir(a: std.mem.Allocator, io: std.Io, root: []const u8, dir_name: []const
         }
     }
     // drafters are named for it; a checkpoint still downloading must not be
-    // mistaken for one just because it has few shards yet
-    const is_drafter = lowerContains(dir_name, "lil") or lowerContains(dir_name, "draft") or lowerContains(dir_name, "corr");
+    // mistaken for one just because it has few shards yet. "dflash" covers the
+    // FITQ DFlash2 drafter packs (Qwen4-35B-A3B-DFlash2-FITQ-*.00bpw).
+    const is_drafter = lowerContains(dir_name, "lil") or lowerContains(dir_name, "draft") or lowerContains(dir_name, "corr") or lowerContains(dir_name, "dflash");
     return .{ .bytes = bytes, .shards = shards, .family = family, .quant = quant, .is_drafter = is_drafter };
 }
 
@@ -292,8 +298,17 @@ fn applyConfig(a: std.mem.Allocator, io: std.Io, root: []const u8, models: []Mod
                     if (objGet(item, "cache_gib")) |v| if (v == .integer) {
                         m.profile.cache_gib = @intCast(@max(0, @min(256, v.integer)));
                     };
+                    if (objGet(item, "bind_all")) |v| if (v == .bool) {
+                        m.profile.bind_all = v.bool;
+                    };
                     if (objGet(item, "drafter")) |v| if (v == .string) {
                         m.drafter = v.string;
+                    };
+                    if (objGet(item, "exe")) |v| if (v == .string) {
+                        // A model's own engine install: overrides the catalog exe for
+                        // this model only, so engine branches (v127, v138, v138-fitq)
+                        // can serve beside each other from one list.
+                        m.exe = v.string;
                     };
                     if (objGet(item, "env")) |env| switch (env) {
                         .object => |o| {
@@ -344,6 +359,10 @@ pub fn save(a: std.mem.Allocator, io: std.Io, cat: Catalog) void {
     w.print("{{\n  \"exe\": \"{s}\",\n  \"models\": [\n", .{cat.exe}) catch return;
     for (cat.models, 0..) |m, i| {
         w.print("    {{\n      \"dir\": \"{s}\",\n      \"port\": {d},\n      \"parallel\": {d},\n      \"context\": {d},\n      \"cache_gib\": {d},\n", .{ m.dir, m.profile.port, m.profile.parallel, m.profile.context, m.profile.cache_gib }) catch return;
+        if (m.profile.bind_all) w.print("      \"bind_all\": true,\n", .{}) catch return;
+        // Round-trip the per-model engine pin, or a Save silently strips it and the
+        // next launch uses the catalog exe (the same drift class argv guards against).
+        if (m.exe.len > 0) w.print("      \"exe\": \"{s}\",\n", .{m.exe}) catch return;
         if (m.drafter.len > 0) w.print("      \"drafter\": \"{s}\",\n", .{m.drafter}) catch return;
         w.print("      \"env\": {{", .{}) catch return;
         for (m.profile.env, 0..) |e, j| {
@@ -443,9 +462,12 @@ pub fn load(io: std.Io, a: std.mem.Allocator, root: []const u8, exe: []const u8,
         if (best) |i| m.drafter = drafters.items[i].dir;
     }
 
-    // defaults before the config overlay: unique ports, Bolt recipe env
+    // defaults before the config overlay: family recipes (ports are assigned AFTER the
+    // overlay -- an index-based 8082+i default can land exactly on a configured model's
+    // port, and attach matches by port, so a collision binds the wrong model).
     for (models.items, 0..) |*m, i| {
-        m.profile.port = @intCast(8082 + i);
+        _ = i;
+        m.profile.port = 0;
         if (lowerContains(util.basename(m.dir), "bolt")) {
             m.profile.parallel = 4;
             m.profile.context = 131072;
@@ -477,6 +499,28 @@ pub fn load(io: std.Io, a: std.mem.Allocator, root: []const u8, exe: []const u8,
     }
 
     applyConfig(a, io, root, models.items);
+
+    // Ports for models the config does not cover (still 0): unique among themselves and
+    // clear of every configured port, so an unconfigured folder never steals a live port.
+    {
+        var next: u16 = 8082;
+        for (models.items) |*m| {
+            if (m.profile.port != 0) continue;
+            while (next < 65535) {
+                var taken = false;
+                for (models.items) |*o| {
+                    if (o != m and o.profile.port == next) {
+                        taken = true;
+                        break;
+                    }
+                }
+                if (!taken) break;
+                next += 1;
+            }
+            m.profile.port = next;
+            next += 1;
+        }
+    }
 
     const cfg_exists = blk: {
         var d = std.Io.Dir.openDirAbsolute(io, root, .{}) catch break :blk false;

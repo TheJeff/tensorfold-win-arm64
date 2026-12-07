@@ -11,7 +11,7 @@ rem Windows name (it asks for libwebpdecoder.so.3 even on Windows), but webp.zig
 rem checks TENSORFOLD_LIBWEBP before the name list -- and the engine's own missing-
 library message tells you to set exactly that. So set it in gui/models.json:
 rem
-rem   "TENSORFOLD_LIBWEBP": "...\\zig-out-v126\\native\\lib\\libwebpdecoder.dll"
+rem   "TENSORFOLD_LIBWEBP": "...\\zig-out-v138\\native\\lib\\libwebpdecoder.dll"
 rem
 rem libwebpdecoder is an unconditional CMake target, so turning every tool off still
 rem produces it. The decoder also needs libsharpyuv.dll beside it.
@@ -23,7 +23,7 @@ set "VS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
 set "CMAKE=%VS%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 
 if "%WEBP_VER%"=="" set "WEBP_VER=1.6.0"
-if "%LIBDIR%"=="" set "LIBDIR=%ROOT%\tensorfold\zig-out-v126\native\lib"
+if "%LIBDIR%"=="" set "LIBDIR=%ROOT%\tensorfold\zig-out-v138\native\lib"
 
 set "DL=%ROOT%\downloads"
 set "SRC=%DL%\libwebp-%WEBP_VER%"

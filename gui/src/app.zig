@@ -24,10 +24,12 @@ pub const Action = enum {
     load,
     unload,
     select_model,
+    model_menu,
     edit_port,
     edit_parallel,
     edit_context,
     edit_cache,
+    bind_toggle,
     rescan,
     probe,
     settings,
@@ -101,6 +103,11 @@ pub const App = struct {
     log_path: []const u8 = "",
     /// The engine binary's own version, probed once from `<exe> --version` ("1.2.6").
     engine_version: []const u8 = "",
+    /// The exe the engine_version badge was probed from (fixed buffers, so no arena
+    /// reset can dangle them): re-probed only when the selected model's engine changes.
+    ver_exe_buf: [512]u8 = undefined,
+    ver_exe_len: usize = 0,
+    ver_val_buf: [64]u8 = undefined,
     status_buf: [160]u8 = undefined,
     status_len: usize = 0,
     status_color: theme.Color = theme.ultraviolet.text_mute,
@@ -133,6 +140,8 @@ pub const App = struct {
     serve_arena: std.heap.ArenaAllocator,
     demo: bool = false,
     settings_open: bool = false,
+    /// The model selector's dropdown list is open (the rail's compact selector).
+    menu_open: bool = false,
     quit: bool = false,
 
     pub fn init(
@@ -181,6 +190,25 @@ pub const App = struct {
         return &app.cat.models[app.selected];
     }
 
+    /// Re-probe the engine version badge for the engine the SELECTED model would launch
+    /// (its own exe pin, else the catalog's). With per-model engine pinning the badge must
+    /// follow the selection, or every pinned model shows the catalog install's version.
+    /// Skips the spawn when the engine is the one already probed.
+    pub fn refreshEngineVersion(app: *App) void {
+        const m = app.currentModel() orelse return;
+        const exe = if (m.exe.len > 0) m.exe else app.cat.exe;
+        if (exe.len == 0 or exe.len > app.ver_exe_buf.len) return;
+        if (app.ver_exe_len == exe.len and std.mem.eql(u8, exe, app.ver_exe_buf[0..app.ver_exe_len])) return;
+        var fba_buf: [512]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+        const v = serve.engineVersion(app.io, fba.allocator(), exe, app.cat.root, app.parent_env);
+        if (v.len == 0 or v.len > app.ver_val_buf.len) return;
+        @memcpy(app.ver_exe_buf[0..exe.len], exe);
+        app.ver_exe_len = exe.len;
+        @memcpy(app.ver_val_buf[0..v.len], v);
+        app.engine_version = app.ver_val_buf[0..v.len];
+    }
+
     pub fn servingIndex(app: *const App) ?usize {
         if (app.server) |s| return s.model_index;
         if (app.attached_port) |port| {
@@ -198,6 +226,7 @@ pub const App = struct {
         for (app.cat.models, 0..) |m, i| if (m.profile.port == port) {
             app.selected = i;
         };
+        app.refreshEngineVersion();
         app.history.clear();
         app.snap = .{};
         app.snap_ok = false;
@@ -227,6 +256,7 @@ pub const App = struct {
     }
 
     pub fn loadSelected(app: *App) void {
+        app.refreshEngineVersion();
         const m = app.currentModel() orelse return;
         if (app.server != null) {
             app.stopServer();
@@ -311,6 +341,8 @@ pub const App = struct {
         _ = app.cat_arena.reset(.retain_capacity);
         app.cat = models.load(app.io, app.cat_arena.allocator(), root, exe, app.parent_env);
         if (app.selected >= app.cat.models.len) app.selected = 0;
+        app.ver_exe_len = 0; // the catalog was reloaded; force a re-probe
+        app.refreshEngineVersion();
         app.setStatus("model folder rescanned", theme.pal.text_mute);
     }
 
@@ -422,35 +454,37 @@ pub const App = struct {
         plan_h: f32,
     };
 
-    /// The rail has one fixed height, so cards and the serve plan share it:
-    /// more checkpoints shrink the cards and squeeze the plan, never overlap.
+    /// The rail shows a compact model selector (dropdown) plus ONE card -- the selected
+    /// model's -- so the checkpoint count no longer squeezes the serve plan: every added
+    /// model is one more row in the popup, not one more card in the rail. The open list's
+    /// geometry is menuRowRect's, shared by paint and hit-test.
     pub fn railGeom(app: *const App) RailGeom {
-        const n: f32 = @floatFromInt(@max(1, app.cat.models.len));
-        const top: f32 = 104;
-        const bottom: f32 = 624;
-        // keep at least 200px for the serve plan, whatever the checkpoint count
-        const plan_min: f32 = 200;
-        const room = (bottom - plan_min) - top;
-        var gap: f32 = 8;
-        var card_h: f32 = 112;
-        if (n * (card_h + gap) > room) {
-            card_h = @max(54, room / n - gap);
-            if (n * (card_h + gap) > room) gap = 4;
-        }
-        const cards_end = top + n * (card_h + gap);
-        const plan_y = cards_end + 2;
+        _ = app;
         return .{
-            .card_h = card_h,
-            .gap = gap,
-            .cards_y = top,
-            .plan_y = plan_y,
-            .plan_h = @max(0, bottom - plan_y),
+            .card_h = 112,
+            .gap = 8,
+            .cards_y = 146,
+            .plan_y = 262,
+            .plan_h = 362,
         };
     }
 
+    /// The selected model's card rect -- the only card in the rail now.
     pub fn cardRect(app: *const App, i: usize) Rect {
+        _ = i;
         const g = railGeom(app);
-        return .{ .x = 24, .y = g.cards_y + @as(f32, @floatFromInt(i)) * (g.card_h + g.gap), .w = 308, .h = g.card_h };
+        return .{ .x = 24, .y = g.cards_y, .w = 308, .h = g.card_h };
+    }
+
+    /// The selector bar that opens and closes the model list.
+    fn menuBarRect() Rect {
+        return .{ .x = 24, .y = 104, .w = 308, .h = 34 };
+    }
+
+    /// Row i of the open model list (only meaningful while menu_open): a popup over the
+    /// card and plan area below the bar, so it never needs rail space of its own.
+    fn menuRowRect(i: usize) Rect {
+        return .{ .x = 24, .y = 142 + @as(f32, @floatFromInt(i)) * 34, .w = 308, .h = 32 };
     }
 
     fn loadRect(app: *const App, i: usize) Rect {
@@ -463,6 +497,12 @@ pub const App = struct {
         const x = 24 + @as(f32, @floatFromInt(i % 2)) * 154;
         const y = 688 + @as(f32, @floatFromInt(i / 2)) * 64;
         return .{ .x = x, .y = y, .w = 146, .h = 56 };
+    }
+
+    /// The bind-address row under the launch fields: checked launches with
+    /// --host 0.0.0.0 instead of 127.0.0.1 (the {host} placeholder's source).
+    fn bindRect() Rect {
+        return .{ .x = 24, .y = 810, .w = 308, .h = 22 };
     }
 
     fn settingsBtn() Rect {
@@ -495,12 +535,28 @@ pub const App = struct {
         const close_r = Rect{ .x = W - 52, .y = 8, .w = 40, .h = 30 };
         if (close_r.has(x, y)) return .{ .action = .close, .index = 0, .rect = close_r };
 
-        for (app.cat.models, 0..) |_, i| {
-            const c = app.cardRect(i);
+        // Model selector. While the list is open it swallows rail clicks -- a miss
+        // returns null and click()'s orelse closes it, the same dismiss pattern the
+        // settings overlay uses -- and hover on a row highlights it.
+        const bar_r = menuBarRect();
+        if (app.menu_open) {
+            for (app.cat.models, 0..) |_, i| {
+                const r = menuRowRect(i);
+                if (r.has(x, y)) return .{ .action = .select_model, .index = i, .rect = r };
+            }
+            if (bar_r.has(x, y)) return .{ .action = .model_menu, .index = 0, .rect = bar_r };
+            return null;
+        }
+        if (bar_r.has(x, y)) return .{ .action = .model_menu, .index = 0, .rect = bar_r };
+
+        // the selected model's card -- the only card in the rail now
+        {
+            const i = app.selected;
             if (app.loadRect(i).has(x, y)) {
                 const serving = if (app.servingIndex()) |si| si == i else false;
                 return .{ .action = if (serving) .unload else .load, .index = i, .rect = app.loadRect(i) };
             }
+            const c = app.cardRect(i);
             if (c.has(x, y)) return .{ .action = .select_model, .index = i, .rect = c };
         }
         const fields = [_]Action{ .edit_port, .edit_parallel, .edit_context, .edit_cache };
@@ -509,6 +565,8 @@ pub const App = struct {
         }
         const sb = settingsBtn();
         if (sb.has(x, y)) return .{ .action = .settings, .index = 0, .rect = sb };
+        const bind_r = bindRect();
+        if (bind_r.has(x, y)) return .{ .action = .bind_toggle, .index = 0, .rect = bind_r };
         const rescan_r = Rect{ .x = 24, .y = 632, .w = 308, .h = 22 };
         if (rescan_r.has(x, y)) return .{ .action = .rescan, .index = 0, .rect = rescan_r };
         const probe_r = Rect{ .x = 1236, .y = 424, .w = 96, .h = 20 };
@@ -535,6 +593,7 @@ pub const App = struct {
 
         const hit = app.hitTest(x, y) orelse {
             app.editing = null;
+            app.menu_open = false; // a click outside the open list dismisses it
             return;
         };
         switch (hit.action) {
@@ -542,6 +601,7 @@ pub const App = struct {
             .minimize => _ = w.ShowWindow(app.hwnd, w.SW_MINIMIZE),
             .load => {
                 app.selected = hit.index;
+                app.refreshEngineVersion();
                 app.loadSelected();
             },
             .unload => app.stopServer(),
@@ -550,7 +610,10 @@ pub const App = struct {
             .select_model => {
                 app.selected = hit.index;
                 app.editing = null;
+                app.menu_open = false; // a row pick selects and closes the list
+                app.refreshEngineVersion();
             },
+            .model_menu => app.menu_open = !app.menu_open,
             .edit_port, .edit_parallel, .edit_context, .edit_cache => {
                 app.editing = switch (hit.action) {
                     .edit_port => .port,
@@ -567,6 +630,14 @@ pub const App = struct {
                 };
                 const s2 = std.fmt.bufPrint(&app.edit_buf, "{d}", .{value}) catch app.edit_buf[0..0];
                 app.edit_len = s2.len;
+            },
+            .bind_toggle => {
+                const m = app.currentModel() orelse return;
+                m.profile.bind_all = !m.profile.bind_all;
+                models.save(app.cat_arena.allocator(), app.io, app.cat);
+                var b: [96]u8 = undefined;
+                const msg = std.fmt.bufPrint(&b, "bind {s} saved", .{if (m.profile.bind_all) "0.0.0.0" else "127.0.0.1"}) catch "bind saved";
+                app.setStatus(msg, theme.pal.violet);
             },
             .rescan => app.rescan(),
             .probe => app.sendProbe(),
@@ -786,61 +857,9 @@ pub const App = struct {
         if (app.cat.models.len == 0) {
             p.text("No checkpoints found.", .ui, theme.pal.text_dim, 26, 108);
             p.text("Put a model folder under models/.", .ui_small, theme.pal.text_mute, 26, 130);
-        }
-
-        for (app.cat.models, 0..) |m, i| {
-            const c = app.cardRect(i);
-            const selected = app.selected == i;
-            const serving = if (app.servingIndex()) |si| si == i else false;
-            const loading = serving and app.server != null and app.server.?.state == .loading;
-            const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
-            const border = if (selected) theme.alpha(accent, 200) else theme.pal.line;
-            p.panel(c.x, c.y, c.w, c.h, 10, if (selected) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, border, if (selected) accent else null);
-
-            p.fillCircle(c.x + 16, c.y + 14, 4, accent);
-            if (loading) p.glow(c.x + 16, c.y + 14, 12, 12, theme.pal.amber, 90);
-            p.textFit(m.name, .ui_bold, theme.pal.text, c.x + 28, c.y + 5, c.w - 64);
-            var port_buf: [16]u8 = undefined;
-            const port_text = std.fmt.bufPrint(&port_buf, ":{d}", .{m.profile.port}) catch "";
-            p.textRight(port_text, .mono, theme.pal.text_mute, c.x + c.w - 12, c.y + 5);
-
-            if (c.h >= 92) {
-                var fam_buf: [64]u8 = undefined;
-                const fam = if (m.quant.len > 0)
-                    std.fmt.bufPrint(&fam_buf, "{s} · {s}", .{ m.family, m.quant }) catch m.family
-                else
-                    m.family;
-                p.textFit(fam, .ui_small, theme.pal.text_mute, c.x + 28, c.y + 23, c.w - 40);
-                var size_buf: [32]u8 = undefined;
-                var meta_buf: [128]u8 = undefined;
-                const size = util.fmtBytes(&size_buf, m.bytes);
-                const meta = std.fmt.bufPrint(&meta_buf, "{s} · {d} shards", .{ size, m.shards }) catch size;
-                p.textFit(meta, .ui_small, theme.pal.text_dim, c.x + 14, c.y + 39, c.w - 28);
-            }
-
-            const br = app.loadRect(i);
-            const attached = serving and app.server == null and app.attached_port != null;
-            const hot = (app.hover == .load or app.hover == .unload) and app.hover_index == i;
-            if (serving) {
-                p.panel(br.x, br.y, br.w, br.h, 7, theme.over(theme.pal.red, theme.pal.panel, if (hot) 90 else 60), theme.pal.panel_sunk, theme.alpha(theme.pal.red, 160), null);
-                p.textCentered("UNLOAD", .ui_label, theme.pal.red, br.x + br.w / 2, br.y + br.h / 2 - 5);
-            } else {
-                p.panel(br.x, br.y, br.w, br.h, 7, theme.alpha(theme.pal.violet, if (hot) 255 else 200), theme.alpha(theme.pal.violet_deep, 200), theme.alpha(theme.pal.violet, 255), null);
-                p.textCentered("LOAD", .ui_label, theme.pal.on_accent, br.x + br.w / 2, br.y + br.h / 2 - 5);
-            }
-
-            if (c.h >= 92) {
-                var state_buf: [64]u8 = undefined;
-                const state_line = if (loading)
-                    std.fmt.bufPrint(&state_buf, "loading · {d}s", .{@divTrunc(util.nowMs(app.io) - app.server.?.started_ms, 1000)}) catch ""
-                else if (attached)
-                    std.fmt.bufPrint(&state_buf, "attached · {d} lanes · ctx {d}", .{ m.profile.parallel, m.profile.context }) catch ""
-                else if (serving)
-                    std.fmt.bufPrint(&state_buf, "{d} lanes · ctx {d}", .{ m.profile.parallel, m.profile.context }) catch ""
-                else
-                    std.fmt.bufPrint(&state_buf, "{s}", .{if (m.drafter.len > 0) "drafter paired" else "no drafter"}) catch "";
-                p.textFit(state_line, .ui_small, if (serving or loading) accent else theme.pal.text_mute, br.x + br.w + 8, br.y + 4, c.x + c.w - (br.x + br.w + 16));
-            }
+        } else {
+            app.paintSelectorBar(p);
+            app.paintModelCard(p);
         }
 
         // rescan
@@ -873,7 +892,7 @@ pub const App = struct {
 
                 if (show_engine) {
                     p.textTracking("ENGINE", .ui_label, theme.pal.text_mute, 38, y, 1);
-                    p.textFit(util.basename(app.cat.exe), .mono, theme.pal.text_dim, 38, y + 12, 280);
+                    p.textFit(util.basename(if (m.exe.len > 0) m.exe else app.cat.exe), .mono, theme.pal.text_dim, 38, y + 12, 280);
                     y += row_h;
                 }
                 if (show_drafter) {
@@ -962,14 +981,31 @@ pub const App = struct {
             }
         }
 
+        // bind-address checkbox: launch on 0.0.0.0 instead of loopback-only
+        if (app.currentModel()) |m| {
+            const bd = bindRect();
+            const on = m.profile.bind_all;
+            const hot = app.hover == .bind_toggle;
+            p.panel(bd.x, bd.y, bd.w, bd.h, 6, if (hot or on) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (on) theme.alpha(theme.pal.violet, 180) else if (hot) theme.pal.line_hi else theme.pal.line, null);
+            p.panel(bd.x + 10, bd.y + 4, 14, 14, 3, if (on) theme.alpha(theme.pal.violet, 230) else theme.pal.panel_sunk, theme.pal.panel_sunk, theme.pal.line, null);
+            if (on) {
+                p.line(bd.x + 13, bd.y + 11, bd.x + 16, bd.y + 14, theme.pal.on_accent, 2);
+                p.line(bd.x + 16, bd.y + 14, bd.x + 22, bd.y + 6, theme.pal.on_accent, 2);
+            }
+            p.text("BIND 0.0.0.0", .ui_label, if (on) theme.pal.violet else theme.pal.text_mute, bd.x + 34, bd.y + 7);
+            var host_buf: [16]u8 = undefined;
+            const host = std.fmt.bufPrint(&host_buf, "{s}", .{if (on) "0.0.0.0" else "127.0.0.1"}) catch "";
+            p.textRight(host, .mono, if (on) theme.pal.violet else theme.pal.text_dim, bd.x + bd.w - 10, bd.y + 7);
+        }
+
         if (app.attached_port) |port| {
             var foot_buf: [64]u8 = undefined;
             const foot = std.fmt.bufPrint(&foot_buf, "monitoring external server · {d}", .{port}) catch "";
-            p.textFit(foot, .ui_small, theme.pal.cyan, 38, 828, 280);
+            p.textFit(foot, .ui_small, theme.pal.cyan, 38, 832, 280);
         } else if (app.server != null) {
-            p.text("server started by this GUI", .ui_small, theme.pal.text_mute, 38, 828);
+            p.text("server started by this GUI", .ui_small, theme.pal.text_mute, 38, 832);
         } else {
-            p.text("idle — LOAD starts a server with these settings", .ui_small, theme.pal.text_mute, 38, 828);
+            p.text("idle — LOAD starts a server with these settings", .ui_small, theme.pal.text_mute, 38, 832);
         }
 
         // ---- telemetry -----------------------------------------------------
@@ -1277,7 +1313,117 @@ pub const App = struct {
             p.resetClip();
         }
 
+        if (app.menu_open) app.paintModelMenu(p);
         if (app.settings_open) app.paintSettings(p);
+    }
+
+    /// The closed model selector: current model, its status dot, port, and a chevron.
+    /// One compact bar replaces the per-model card list the rail used to draw.
+    fn paintSelectorBar(app: *App, p: *gfx.Paint) void {
+        const bar_r = menuBarRect();
+        const m = app.currentModel() orelse return;
+        const hot = app.hover == .model_menu or app.menu_open;
+        p.panel(bar_r.x, bar_r.y, bar_r.w, bar_r.h, 10, if (hot) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (hot) theme.pal.line_hi else theme.pal.line, null);
+        const serving = if (app.servingIndex()) |si| si == app.selected else false;
+        const loading = serving and app.server != null and app.server.?.state == .loading;
+        const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
+        p.fillCircle(bar_r.x + 16, bar_r.y + 15, 4, accent);
+        if (loading) p.glow(bar_r.x + 16, bar_r.y + 15, 12, 12, theme.pal.amber, 90);
+        p.textFit(m.name, .ui_bold, theme.pal.text, bar_r.x + 28, bar_r.y + 9, bar_r.w - 88);
+        var port_buf: [16]u8 = undefined;
+        const port_text = std.fmt.bufPrint(&port_buf, ":{d}", .{m.profile.port}) catch "";
+        p.textRight(port_text, .mono, theme.pal.text_mute, bar_r.x + bar_r.w - 34, bar_r.y + 10);
+        p.text(if (app.menu_open) "▲" else "▼", .ui_small, theme.pal.text_dim, bar_r.x + bar_r.w - 24, bar_r.y + 10);
+    }
+
+    /// The selected model's card: the only card in the rail. Same content the old
+    /// per-model card carried (name, family·quant, size·shards, LOAD/UNLOAD, state).
+    fn paintModelCard(app: *App, p: *gfx.Paint) void {
+        const m = app.currentModel() orelse return;
+        const i = app.selected;
+        const c = app.cardRect(i);
+        const selected = true;
+        const serving = if (app.servingIndex()) |si| si == i else false;
+        const loading = serving and app.server != null and app.server.?.state == .loading;
+        const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
+        const border = if (selected) theme.alpha(accent, 200) else theme.pal.line;
+        p.panel(c.x, c.y, c.w, c.h, 10, if (selected) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, border, if (selected) accent else null);
+
+        p.fillCircle(c.x + 16, c.y + 14, 4, accent);
+        if (loading) p.glow(c.x + 16, c.y + 14, 12, 12, theme.pal.amber, 90);
+        p.textFit(m.name, .ui_bold, theme.pal.text, c.x + 28, c.y + 5, c.w - 64);
+        var port_buf: [16]u8 = undefined;
+        const port_text = std.fmt.bufPrint(&port_buf, ":{d}", .{m.profile.port}) catch "";
+        p.textRight(port_text, .mono, theme.pal.text_mute, c.x + c.w - 12, c.y + 5);
+
+        var fam_buf: [64]u8 = undefined;
+        const fam = if (m.quant.len > 0)
+            std.fmt.bufPrint(&fam_buf, "{s} · {s}", .{ m.family, m.quant }) catch m.family
+        else
+            m.family;
+        p.textFit(fam, .ui_small, theme.pal.text_mute, c.x + 28, c.y + 23, c.w - 40);
+        var size_buf: [32]u8 = undefined;
+        var meta_buf: [128]u8 = undefined;
+        const size = util.fmtBytes(&size_buf, m.bytes);
+        const meta = std.fmt.bufPrint(&meta_buf, "{s} · {d} shards", .{ size, m.shards }) catch size;
+        p.textFit(meta, .ui_small, theme.pal.text_dim, c.x + 14, c.y + 39, c.w - 28);
+
+        const br = app.loadRect(i);
+        const attached = serving and app.server == null and app.attached_port != null;
+        const hot = (app.hover == .load or app.hover == .unload) and app.hover_index == i;
+        if (serving) {
+            p.panel(br.x, br.y, br.w, br.h, 7, theme.over(theme.pal.red, theme.pal.panel, if (hot) 90 else 60), theme.pal.panel_sunk, theme.alpha(theme.pal.red, 160), null);
+            p.textCentered("UNLOAD", .ui_label, theme.pal.red, br.x + br.w / 2, br.y + br.h / 2 - 5);
+        } else {
+            p.panel(br.x, br.y, br.w, br.h, 7, theme.alpha(theme.pal.violet, if (hot) 255 else 200), theme.alpha(theme.pal.violet_deep, 200), theme.alpha(theme.pal.violet, 255), null);
+            p.textCentered("LOAD", .ui_label, theme.pal.on_accent, br.x + br.w / 2, br.y + br.h / 2 - 5);
+        }
+
+        var state_buf: [64]u8 = undefined;
+        const state_line = if (loading)
+            std.fmt.bufPrint(&state_buf, "loading · {d}s", .{@divTrunc(util.nowMs(app.io) - app.server.?.started_ms, 1000)}) catch ""
+        else if (attached)
+            std.fmt.bufPrint(&state_buf, "attached · {d} lanes · ctx {d}", .{ m.profile.parallel, m.profile.context }) catch ""
+        else if (serving)
+            std.fmt.bufPrint(&state_buf, "{d} lanes · ctx {d}", .{ m.profile.parallel, m.profile.context }) catch ""
+        else
+            std.fmt.bufPrint(&state_buf, "{s}", .{if (m.drafter.len > 0) "drafter paired" else "no drafter"}) catch "";
+        p.textFit(state_line, .ui_small, if (serving or loading) accent else theme.pal.text_mute, br.x + br.w + 8, br.y + 4, c.x + c.w - (br.x + br.w + 16));
+    }
+
+    /// The open model list: an opaque popup over the card and plan area. Text queued by
+    /// the panels underneath is flushed first (the scrim rule), or it would draw on top
+    /// of this list. Hit rectangles are menuRowRect's -- the same function, by rule.
+    fn paintModelMenu(app: *App, p: *gfx.Paint) void {
+        p.flushTextNow();
+        // Opaque backdrop over the whole rows region, ending in the gutter between the
+        // plan panel's text rows: without it, the plan's ENDPOINT line pokes out under
+        // the last row half-clipped (the popup's edge falls mid-line).
+        const g = railGeom(app);
+        const n = app.cat.models.len;
+        const cover_bottom = @max(142 + @as(f32, @floatFromInt(n)) * 34 + 4, g.plan_y + 53);
+        p.rect(12, 138, 332, cover_bottom - 138, theme.pal.bg_bot);
+        for (app.cat.models, 0..) |m, i| {
+            const r = menuRowRect(i);
+            const serving = if (app.servingIndex()) |si| si == i else false;
+            const loading = serving and app.server != null and app.server.?.state == .loading;
+            const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
+            const sel = app.selected == i;
+            const hot = app.hover == .select_model and app.hover_index == i;
+            p.panel(r.x, r.y, r.w, r.h, 8, if (sel or hot) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (sel) theme.alpha(accent, 200) else if (hot) theme.pal.line_hi else theme.pal.line, if (sel) accent else null);
+            p.fillCircle(r.x + 16, r.y + 14, 4, accent);
+            p.textFit(m.name, .ui, theme.pal.text, r.x + 28, r.y + 5, r.w - 96);
+            var port_buf: [16]u8 = undefined;
+            const port_text = std.fmt.bufPrint(&port_buf, ":{d}", .{m.profile.port}) catch "";
+            p.textRight(port_text, .mono, theme.pal.text_mute, r.x + r.w - 12, r.y + 5);
+            var eng_buf: [64]u8 = undefined;
+            if (m.exe.len > 0) {
+                const eng = std.fmt.bufPrint(&eng_buf, "{s}", .{util.basename(m.exe)}) catch "";
+                p.textFit(eng, .ui_small, theme.pal.text_dim, r.x + 28, r.y + 19, r.w - 48);
+            } else {
+                p.textFit(m.family, .ui_small, theme.pal.text_dim, r.x + 28, r.y + 19, r.w - 48);
+            }
+        }
     }
 
     fn paintSettings(app: *App, p: *gfx.Paint) void {

@@ -29,6 +29,11 @@ zig-out/
 .acl-recovery/
 .analysis/
 
+# scratch/ holds the port-review probe runs (mutant logs, GPU/host test output)
+# that back the receipts in docs/receipts/; the *.log blanket covers most of it,
+# the run-*.bat harnesses are box-local. Local working notes, never source.
+scratch/
+
 # vision-probe.py used to re-encode fixtures beside them; sends are raw now, but
 # keep any leftover artifacts out of the committed fixture set.
 tests/engine/fixtures/*.probe.*
