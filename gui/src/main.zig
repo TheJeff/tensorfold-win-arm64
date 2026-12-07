@@ -232,7 +232,8 @@ fn fillDemo(app: *app_mod.App) void {
     }
     app.anim_decode = 88.7;
     app.anim_prefill = 2463;
-    app.setStatus("serving", theme.pal.green);
+    // No setStatus here: the header chip and the log both say this frame is sample
+    // data, and a green "serving" would contradict them.
 }
 
 const WarmCtx = struct {

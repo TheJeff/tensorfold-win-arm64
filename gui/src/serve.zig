@@ -127,10 +127,15 @@ pub fn planText(a: std.mem.Allocator, cat: models.Catalog, m: models.Model) ![]c
 /// skipped: the card above already shows the name. This runs on every paint, so it writes
 /// into the caller's buffer instead of allocating 60 times a second.
 pub fn flagsBuf(buf: []u8, cat: models.Catalog, m: models.Model) []const u8 {
-    var fba = std.heap.FixedBufferAllocator.init(buf);
-    const a = fba.allocator();
+    // argv gets its own scratch: the caller's buffer is the OUTPUT, and sharing one
+    // FixedBufferAllocator meant argv ate it first and the row rendered empty.
+    var scratch: [8192]u8 = undefined;
+    var sfa = std.heap.FixedBufferAllocator.init(&scratch);
+    const a = sfa.allocator();
     const argv = buildArgv(a, cat, m) catch return "";
     var out: std.ArrayList(u8) = .empty;
+    var ofa = std.heap.FixedBufferAllocator.init(buf);
+    const oa = ofa.allocator();
     var i: usize = 1;
     var first = true;
     while (i < argv.len) {
@@ -140,16 +145,21 @@ pub fn flagsBuf(buf: []u8, cat: models.Catalog, m: models.Model) []const u8 {
             i += 1;
             continue;
         }
-        if (!first) out.append(a, ' ') catch break;
+        // --name and its value are dropped: the model name is already on screen, and
+        // leaving "--name" in place read as a flag with no argument.
+        if (std.mem.eql(u8, t, "--name")) {
+            i += 2;
+            continue;
+        }
+        if (!first) out.append(oa, ' ') catch break;
         first = false;
-        out.appendSlice(a, t) catch break;
+        out.appendSlice(oa, t) catch break;
         i += 1;
-        if (std.mem.eql(u8, t, "--name")) continue; // its value is a name, not a flag
         if (i < argv.len) {
             const v = argv[i];
             if (!(v.len > 1 and v[0] == '-' and v[1] == '-')) {
-                out.append(a, ' ') catch break;
-                out.appendSlice(a, v) catch break;
+                out.append(oa, ' ') catch break;
+                out.appendSlice(oa, v) catch break;
                 i += 1;
             }
         }

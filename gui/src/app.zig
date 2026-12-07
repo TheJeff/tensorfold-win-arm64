@@ -489,20 +489,27 @@ pub const App = struct {
 
     fn loadRect(app: *const App, i: usize) Rect {
         const c = app.cardRect(i);
-        const h: f32 = if (c.h >= 84) 24 else 20;
-        return .{ .x = c.x + 12, .y = c.y + c.h - h - 10, .w = 100, .h = h };
+        const h: f32 = 26;
+        // LOAD is the app's primary action, so it is the card's full width instead of
+        // a 100px chip in the corner with dead space to its right.
+        return .{ .x = c.x + 12, .y = c.y + c.h - h - 10, .w = c.w - 24, .h = h };
     }
 
     fn fieldRect(i: usize) Rect {
         const x = 24 + @as(f32, @floatFromInt(i % 2)) * 154;
-        const y = 688 + @as(f32, @floatFromInt(i / 2)) * 64;
+        const y = 632 + @as(f32, @floatFromInt(i / 2)) * 64;
         return .{ .x = x, .y = y, .w = 146, .h = 56 };
     }
 
     /// The bind-address row under the launch fields: checked launches with
     /// --host 0.0.0.0 instead of 127.0.0.1 (the {host} placeholder's source).
     fn bindRect() Rect {
-        return .{ .x = 24, .y = 810, .w = 308, .h = 22 };
+        return .{ .x = 24, .y = 754, .w = 308, .h = 22 };
+    }
+
+    /// Rescan sits in the MODELS header: same function paints it and hit-tests it.
+    fn rescanRect() Rect {
+        return .{ .x = 268, .y = 71, .w = 62, .h = 18 };
     }
 
     fn settingsBtn() Rect {
@@ -567,10 +574,12 @@ pub const App = struct {
         if (sb.has(x, y)) return .{ .action = .settings, .index = 0, .rect = sb };
         const bind_r = bindRect();
         if (bind_r.has(x, y)) return .{ .action = .bind_toggle, .index = 0, .rect = bind_r };
-        const rescan_r = Rect{ .x = 24, .y = 632, .w = 308, .h = 22 };
+        const rescan_r = rescanRect();
         if (rescan_r.has(x, y)) return .{ .action = .rescan, .index = 0, .rect = rescan_r };
         const probe_r = Rect{ .x = 1236, .y = 424, .w = 96, .h = 20 };
-        if (probe_r.has(x, y)) return .{ .action = .probe, .index = 0, .rect = probe_r };
+        // same condition the paint uses: an undrawn control must not be clickable
+        if ((app.demo or app.attached_port != null or app.server != null) and probe_r.has(x, y))
+            return .{ .action = .probe, .index = 0, .rect = probe_r };
         return null;
     }
 
@@ -697,7 +706,10 @@ pub const App = struct {
 
     fn label(app: *App, p: *gfx.Paint, s: []const u8, x: f32, y: f32) void {
         _ = app;
-        p.textTracking(s, .ui_label, theme.pal.text_mute, x, y, 1);
+        // Panel titles are a distinct step from the .ui_label field labels inside
+        // them: at 10px muted both read as the same rank, so nothing tells you
+        // where a section starts.
+        p.textTracking(s, .section, theme.pal.text_dim, x, y, 1);
     }
 
     fn chip(p: *gfx.Paint, x: f32, y: f32, text: []const u8, c: theme.Color) void {
@@ -714,11 +726,13 @@ pub const App = struct {
         }
     }
 
+    /// One live counter. No tile box: eight bordered cells read as eight equally
+    /// important things, and the border is what the eye sorts by instead of the
+    /// numbers. Label above value, hairline under the row instead.
     fn tile(app: *App, p: *gfx.Paint, r: Rect, name: []const u8, value: []const u8, c: theme.Color) void {
         _ = app;
-        p.panel(r.x, r.y, r.w, r.h, 8, theme.over(c, theme.pal.panel_hi, 8), theme.pal.panel_sunk, theme.pal.line, null);
-        p.textTracking(name, .ui_label, theme.pal.text_mute, r.x + 10, r.y + 9, 1);
-        p.text(value, .mono_bold, c, r.x + 10, r.y + 26);
+        p.textTracking(name, .ui_label, theme.pal.text_mute, r.x, r.y + 4, 1);
+        p.text(value, .mono_bold, c, r.x, r.y + 24);
     }
 
     pub fn paint(app: *App, p: *gfx.Paint) void {
@@ -763,7 +777,7 @@ pub const App = struct {
         }) |btn| {
             const hovered = app.hover == btn.act;
             p.panel(btn.x, 8, 40, 30, 8, if (hovered) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (hovered) theme.pal.line_hi else theme.pal.line, null);
-            p.textCentered(btn.label, .ui_small, if (hovered) theme.pal.text else theme.pal.text_dim, btn.x + 20, 15);
+            p.textIn(btn.label, .ui_small, if (hovered) theme.pal.text else theme.pal.text_dim, btn.x, 8, 40, 30);
         }
 
         // skin button (settings overlay)
@@ -782,7 +796,10 @@ pub const App = struct {
             }
         }
 
-        // connection chip
+        // connection chip: a badge for a state worth reporting. Idle is the default
+        // state, so it draws nothing -- a permanent "IDLE" pill is furniture. The
+        // demo frame says it is a demo instead of presenting invented numbers as a
+        // live server.
         const state_text = if (app.attached_port != null) "ATTACHED" else if (app.server) |s| switch (s.state) {
             .loading => "LOADING",
             .serving => "SERVING",
@@ -795,14 +812,23 @@ pub const App = struct {
             .failed => theme.pal.red,
             else => theme.pal.text_mute,
         } else theme.pal.text_mute;
-        var chip_buf: [96]u8 = undefined;
-        const endpoint = if (app.attached_port) |aport| std.fmt.bufPrint(&chip_buf, "{s} · 127.0.0.1:{d}", .{ state_text, aport }) catch state_text else if (app.server) |s| std.fmt.bufPrint(&chip_buf, "{s} · 127.0.0.1:{d}", .{ state_text, s.port }) catch state_text else state_text;
-        const chip_track: i32 = 1;
-        const cw = p.textWidth(endpoint, .ui_small, chip_track) + 46;
-        const chip_left = W - 176 - cw;
-        p.panel(chip_left, 12, cw, 28, 14, theme.pal.panel_hi, theme.pal.panel_sunk, theme.alpha(state_color, 120), null);
-        p.fillCircle(chip_left + 16, 26, 4, state_color);
-        p.textTracking(endpoint, .ui_small, state_color, chip_left + 28, 19, chip_track);
+        var chip_left: f32 = W - 176;
+        if (app.demo) {
+            const sample = "SAMPLE DATA";
+            const sw = p.textWidth(sample, .ui_small, 1) + 26;
+            chip_left = W - 176 - sw;
+            p.panel(chip_left, 12, sw, 28, 14, theme.pal.panel, theme.pal.panel_sunk, theme.pal.line, null);
+            p.textTracking(sample, .ui_small, theme.pal.text_mute, chip_left + 13, p.textCapTopIn(.ui_small, 12, 28), 1);
+        } else if (app.attached_port != null or app.server != null) {
+            var chip_buf: [96]u8 = undefined;
+            const endpoint = if (app.attached_port) |aport| std.fmt.bufPrint(&chip_buf, "{s} · 127.0.0.1:{d}", .{ state_text, aport }) catch state_text else if (app.server) |s| std.fmt.bufPrint(&chip_buf, "{s} · 127.0.0.1:{d}", .{ state_text, s.port }) catch state_text else state_text;
+            const chip_track: i32 = 1;
+            const cw = p.textWidth(endpoint, .ui_small, chip_track) + 46;
+            chip_left = W - 176 - cw;
+            p.panel(chip_left, 12, cw, 28, 14, theme.pal.panel_hi, theme.pal.panel_sunk, theme.alpha(state_color, 120), null);
+            p.fillCircle(chip_left + 16, 26, 4, state_color);
+            p.textTracking(endpoint, .ui_small, state_color, chip_left + 28, p.textCapTopIn(.ui_small, 12, 28), chip_track);
+        }
 
         // engine version: what the binary on disk is (probed once) and what the server reports.
         // A mismatch is the case worth seeing, so it is the one that turns amber.
@@ -823,7 +849,7 @@ pub const App = struct {
                 const vc = if (mismatch) theme.pal.amber else if (running.len > 0) theme.pal.green else theme.pal.text_mute;
                 const vw = p.textWidth(vtext, .mono, 0) + 18;
                 p.panel(left_x, 13, vw, 26, 13, theme.pal.panel_sunk, theme.pal.panel_sunk, theme.alpha(vc, 130), null);
-                p.text(vtext, .mono, vc, left_x + 9, 20);
+                p.text(vtext, .mono, vc, left_x + 9, p.textCapTopIn(.mono, 13, 26));
                 left_x += vw + 16;
             }
         }
@@ -849,9 +875,18 @@ pub const App = struct {
         // ---- left rail -----------------------------------------------------
         p.panel(12, 62, 332, 786, 14, theme.pal.panel_hi, theme.pal.panel_sunk, theme.pal.line, null);
         app.label(p, "MODELS", 26, 76);
-        var count_buf: [32]u8 = undefined;
-        const count_text = std.fmt.bufPrint(&count_buf, "{d} FOUND", .{app.cat.models.len}) catch "";
-        p.textRight(count_text, .ui_label, theme.pal.text_mute, 330, 76);
+        // The rescan action belongs to the model list, so it lives in that list's
+        // header. It used to be a 308px full-width bar between the plan and the
+        // launch fields, where it read as part of neither.
+        {
+            const rr = rescanRect();
+            const rescan_hot = app.hover == .rescan;
+            var count_buf: [32]u8 = undefined;
+            const count_text = std.fmt.bufPrint(&count_buf, "{d} FOUND", .{app.cat.models.len}) catch "";
+            p.textRight(count_text, .ui_label, theme.pal.text_mute, rr.x - 12, 77);
+            p.panel(rr.x, rr.y, rr.w, rr.h, 5, if (rescan_hot) theme.pal.panel else theme.pal.panel_sunk, theme.pal.panel_sunk, if (rescan_hot) theme.alpha(theme.pal.violet, 150) else theme.pal.line, null);
+            p.textIn("RESCAN", .ui_label, if (rescan_hot) theme.pal.violet else theme.pal.text_mute, rr.x, rr.y, rr.w, rr.h);
+        }
 
         const rg = railGeom(app);
         if (app.cat.models.len == 0) {
@@ -862,17 +897,16 @@ pub const App = struct {
             app.paintModelCard(p);
         }
 
-        // rescan
-        const rescan_hot = app.hover == .rescan;
-        p.panel(24, 632, 308, 22, 6, if (rescan_hot) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, theme.pal.line, null);
-        p.textCentered("RESCAN MODEL FOLDER", .ui_label, if (rescan_hot) theme.pal.violet else theme.pal.text_mute, 178, 638);
+        // rescan now lives in the MODELS header; this space belongs to the plan
 
         // serve plan: fills exactly the space the cards leave
         if (rg.plan_h >= 76) {
-            p.panel(24, rg.plan_y, 308, rg.plan_h, 10, theme.pal.panel, theme.pal.panel_sunk, theme.pal.line, null);
-            app.label(p, "SERVE PLAN", 38, rg.plan_y + 9);
+            // A section inside the rail, not a panel inside a panel. The rail is the
+            // container; the second border only gave the eye another box to sort and
+            // made three nested surfaces in 332px.
+            p.line(24, rg.plan_y, 332, rg.plan_y, theme.pal.line, 1);
+            app.label(p, "SERVE PLAN", 26, rg.plan_y + 12);
             if (app.currentModel()) |m| {
-                const plan_bottom = rg.plan_y + rg.plan_h;
                 var y = rg.plan_y + 25;
                 const row_h: f32 = 30;
                 const show_engine = rg.plan_h >= 150;
@@ -899,7 +933,7 @@ pub const App = struct {
                     p.textTracking("DRAFTER", .ui_label, theme.pal.text_mute, 38, y, 1);
                     var dr_buf: [128]u8 = undefined;
                     const dr = if (m.drafter.len > 0) std.fmt.bufPrint(&dr_buf, "{s}", .{util.basename(m.drafter)}) catch "—" else "none (no speculation)";
-                    p.textFit(dr, .mono, if (m.drafter.len > 0) theme.pal.magenta else theme.pal.text_mute, 38, y + 12, 280);
+                    p.textFit(dr, .mono, if (m.drafter.len > 0) theme.pal.text_dim else theme.pal.text_mute, 38, y + 12, 280);
                     y += row_h;
                 }
                 if (show_flags) {
@@ -907,49 +941,97 @@ pub const App = struct {
                     var src_buf: [80]u8 = undefined;
                     const lbl = std.fmt.bufPrint(&src_buf, "FLAGS · {s}", .{std.fs.path.basename(app.cat.serve_src)}) catch "FLAGS";
                     p.textTracking(lbl, .ui_label, theme.pal.text_mute, 38, y, 1);
-                    // Derived from the argv that will actually be spawned. The previous
-                    // hand-written summary listed --parallel/--context/--prompt-cache-gib/
-                    // --dashboard whether or not that was what got launched, so an edit to
-                    // serve.json would have left the panel cheerfully lying.
+                    // Derived from the argv that will actually be spawned. The launch
+                    // line runs ~110 characters, and one textFit cut it at "--par…",
+                    // so it wraps into the space above ENVIRONMENT instead.
                     var fl_buf: [1024]u8 = undefined;
                     const flags = serve.flagsBuf(&fl_buf, app.cat, m.*);
-                    p.textFit(flags, .mono, theme.pal.text_dim, 38, y + 12, 280);
-                    y += row_h;
-                }
-                if (show_env) {
-                    p.textTracking("ENVIRONMENT", .ui_label, theme.pal.text_mute, 38, y, 1);
-                    y += 13;
-                    const room = @max(0.0, (plan_bottom - 18) - y);
-                    const max_lines: usize = @intFromFloat(@min(7.0, room / 14.0));
-                    if (m.profile.env.len == 0) {
-                        p.text("none", .mono, theme.pal.text_mute, 38, y);
-                    } else {
-                        for (m.profile.env, 0..) |e, k| {
-                            if (k >= max_lines) break;
-                            var env_buf: [160]u8 = undefined;
-                            const etxt = std.fmt.bufPrint(&env_buf, "{s}={s}", .{ e.key, if (e.value.len > 40) util.basename(e.value) else e.value }) catch "";
-                            p.textFit(etxt, .mono, theme.pal.text_mute, 38, y, 280);
-                            y += 14;
+                    var line: [160]u8 = undefined;
+                    var llen: usize = 0;
+                    var fy = y + 12;
+                    var rows: usize = 0;
+                    var truncated = false;
+                    var it = std.mem.tokenizeScalar(u8, flags, ' ');
+                    while (it.next()) |word| {
+                        const sep: usize = if (llen > 0) 1 else 0;
+                        if (llen + sep + word.len > line.len) {
+                            truncated = true;
+                            break;
+                        }
+                        if (sep == 1) line[llen] = ' ';
+                        @memcpy(line[llen + sep ..][0..word.len], word);
+                        const cand = line[0 .. llen + sep + word.len];
+                        if (llen > 0 and p.textWidth(cand, .mono_small, 0) > 292) {
+                            p.text(line[0..llen], .mono_small, theme.pal.text_dim, 38, fy);
+                            fy += 13;
+                            rows += 1;
+                            @memcpy(line[0..word.len], word);
+                            llen = word.len;
+                            if (rows == 4) {
+                                truncated = true;
+                                break;
+                            }
+                        } else {
+                            llen = cand.len;
                         }
                     }
+                    if (llen > 0) {
+                        p.text(line[0..llen], .mono_small, theme.pal.text_dim, 38, fy);
+                        fy += 13;
+                    }
+                    if (truncated) p.text("…", .mono_small, theme.pal.text_mute, 38, fy);
+                    y = @max(y + row_h, fy);
                 }
-                if ((app.server != null or app.attached_port != null) and plan_bottom - y > 14) {
-                    p.text("running — unload before editing ports", .ui_small, theme.pal.amber, 38, plan_bottom - 16);
+                // ENVIRONMENT is its own section, not the tail of the plan's row flow.
+                // Anchoring it here closes the 150px hole the old rail left between the
+                // plan and the launch fields, and gives the overrides a heading of their
+                // own instead of hanging off FLAGS.
+                if (show_env) {
+                    const env_top = rg.plan_y + 196;
+                    p.line(24, env_top - 12, 332, env_top - 12, theme.pal.line, 1);
+                    var lbl_buf: [40]u8 = undefined;
+                    const env_lbl = if (m.profile.env.len == 0)
+                        "ENVIRONMENT"
+                    else
+                        std.fmt.bufPrint(&lbl_buf, "ENVIRONMENT · {d}", .{m.profile.env.len}) catch "ENVIRONMENT";
+                    p.textTracking(env_lbl, .ui_label, theme.pal.text_mute, 26, env_top, 1);
+                    var ey = env_top + 14;
+                    if (m.profile.env.len == 0) {
+                        p.text("none", .mono_small, theme.pal.text_mute, 38, ey);
+                    } else {
+                        const max_rows: usize = 7;
+                        const keep = if (m.profile.env.len > max_rows and max_rows > 1) max_rows - 1 else @min(m.profile.env.len, max_rows);
+                        for (m.profile.env[0..keep]) |e| {
+                            var env_buf: [160]u8 = undefined;
+                            const etxt = std.fmt.bufPrint(&env_buf, "{s}={s}", .{ e.key, if (e.value.len > 40) util.basename(e.value) else e.value }) catch "";
+                            p.textFit(etxt, .mono_small, theme.pal.text_mute, 38, ey, 292);
+                            ey += 13;
+                        }
+                        if (keep < m.profile.env.len) {
+                            var more_buf: [32]u8 = undefined;
+                            const more = std.fmt.bufPrint(&more_buf, "+{d} more", .{m.profile.env.len - keep}) catch "";
+                            p.text(more, .mono_small, theme.pal.text_dim, 38, ey);
+                        }
+                    }
                 }
             } else {
                 p.text("Select a checkpoint on the left.", .ui_small, theme.pal.text_mute, 38, rg.plan_y + 30);
             }
         }
 
-        // launch settings
-        p.panel(24, 656, 308, 192, 10, theme.pal.panel, theme.pal.panel_sunk, theme.pal.line, null);
-        app.label(p, "LAUNCH SETTINGS", 38, 666);
-        if (app.currentModel()) |m| {
+        // launch settings: the last section of the rail, split by a rule
+        p.line(24, 600, 332, 600, theme.pal.line, 1);
+        app.label(p, "LAUNCH SETTINGS", 26, 612);
+        // While a server is up the caveat outranks the folder name, which the card and
+        // the plan already carry. Both in one row would overdraw.
+        if (app.server != null or app.attached_port != null) {
+            p.textRight("unload before editing ports", .ui_small, theme.pal.amber, 330, 612);
+        } else if (app.currentModel()) |m| {
             // sit the folder name after the section label, using the rest of the
             // header row instead of right-aligning it into the label
-            const label_w = p.textWidth("LAUNCH SETTINGS", .ui_label, 1);
-            const name_x = 38 + label_w + 16;
-            p.textFit(util.basename(m.dir), .ui_small, theme.pal.text_mute, name_x, 666, 330 - name_x);
+            const label_w = p.textWidth("LAUNCH SETTINGS", .section, 1);
+            const name_x = 26 + label_w + 16;
+            p.textFit(util.basename(m.dir), .ui_small, theme.pal.text_mute, name_x, 612, 330 - name_x);
         }
 
         const field_names = [_][]const u8{ "PORT", "LANES", "CONTEXT", "CACHE GiB" };
@@ -992,21 +1074,20 @@ pub const App = struct {
                 p.line(bd.x + 13, bd.y + 11, bd.x + 16, bd.y + 14, theme.pal.on_accent, 2);
                 p.line(bd.x + 16, bd.y + 14, bd.x + 22, bd.y + 6, theme.pal.on_accent, 2);
             }
-            p.text("BIND 0.0.0.0", .ui_label, if (on) theme.pal.violet else theme.pal.text_mute, bd.x + 34, bd.y + 7);
+            p.text("BIND 0.0.0.0", .ui_label, if (on) theme.pal.violet else theme.pal.text_mute, bd.x + 34, p.textCapTopIn(.ui_label, bd.y, bd.h));
             var host_buf: [16]u8 = undefined;
             const host = std.fmt.bufPrint(&host_buf, "{s}", .{if (on) "0.0.0.0" else "127.0.0.1"}) catch "";
-            p.textRight(host, .mono, if (on) theme.pal.violet else theme.pal.text_dim, bd.x + bd.w - 10, bd.y + 7);
+            p.textRight(host, .mono, if (on) theme.pal.violet else theme.pal.text_dim, bd.x + bd.w - 10, p.textCapTopIn(.mono, bd.y, bd.h));
         }
 
         if (app.attached_port) |port| {
             var foot_buf: [64]u8 = undefined;
             const foot = std.fmt.bufPrint(&foot_buf, "monitoring external server · {d}", .{port}) catch "";
-            p.textFit(foot, .ui_small, theme.pal.cyan, 38, 832, 280);
+            p.textFit(foot, .ui_small, theme.pal.cyan, 26, 832, 306);
         } else if (app.server != null) {
-            p.text("server started by this GUI", .ui_small, theme.pal.text_mute, 38, 832);
-        } else {
-            p.text("idle — LOAD starts a server with these settings", .ui_small, theme.pal.text_mute, 38, 832);
+            p.text("server started by this GUI", .ui_small, theme.pal.text_mute, 26, 832);
         }
+        // idle draws nothing: the state already appears once, in the log's empty state
 
         // ---- telemetry -----------------------------------------------------
         const snap = app.snap;
@@ -1056,13 +1137,15 @@ pub const App = struct {
         var pre_num: [24]u8 = undefined;
         var pre_line: [64]u8 = undefined;
         const pl = std.fmt.bufPrint(&pre_line, "{s} tok/s prefill", .{util.fmtInt(&pre_num, @intFromFloat(app.anim_prefill))}) catch "";
-        p.textCentered(pl, .ui_small, if (snap.prefill_tps > 0) theme.pal.cyan else theme.pal.text_mute, gx, gy + 34);
+        // Same rule as the gauge: no server, no number. "0 tok/s prefill" reads as a
+        // measurement, and there is nothing being measured.
+        p.textCentered(if (live) pl else "— tok/s prefill", .ui_small, if (live and snap.prefill_tps > 0) theme.pal.cyan else theme.pal.text_mute, gx, gy + 34);
 
         // acceptance + in-flight strip
         var acc_buf: [48]u8 = undefined;
         const acc_pct: f64 = if (snap.drafted > 0) @as(f64, @floatFromInt(snap.accepted)) / @as(f64, @floatFromInt(snap.drafted)) * 100 else 0;
         const acc = std.fmt.bufPrint(&acc_buf, "MTP {d:.0}% accepted", .{acc_pct}) catch "";
-        p.textCentered(acc, .ui_small, if (acc_pct > 0) theme.pal.magenta else theme.pal.text_mute, gx, gy + 52);
+        p.textCentered(if (live) acc else "MTP — accepted", .ui_small, if (live and acc_pct > 0) theme.pal.magenta else theme.pal.text_mute, gx, gy + 52);
 
         // idle: name the last measured rate instead of leaving the gauge blank
         if (!live or snap.running == 0) {
@@ -1097,10 +1180,12 @@ pub const App = struct {
         // throughput chart
         p.panel(802, 62, 546, 332, 14, theme.pal.panel_hi, theme.pal.panel_sunk, theme.pal.line, null);
         app.label(p, "THROUGHPUT · 5 MIN", 820, 78);
-        p.textRight("decode", .ui_label, theme.pal.violet, 1210, 78);
-        p.textRight("prefill", .ui_label, theme.pal.cyan, 1330, 78);
+        // No legend: the chart plots decode only, so a "prefill" key is a key for a
+        // line that is not there. NOW / PEAK / AVG name the numbers at the right.
 
-        const plot = Rect{ .x = 820, .y = 104, .w = 470, .h = 240 };
+        // Labels sit in a 40px gutter inside the panel. At x=820 they were right-aligned
+        // 6px left of the plot, which put "153" and "115" across the panel border.
+        const plot = Rect{ .x = 860, .y = 104, .w = 432, .h = 240 };
         var peak_raw: f64 = 0;
         for (0..app.history.len) |i| peak_raw = @max(peak_raw, app.history.at(i).decode);
         const peak: f64 = @max(100, peak_raw * 1.2);
@@ -1111,7 +1196,7 @@ pub const App = struct {
             p.dashedLine(plot.x, y, plot.x + plot.w, y, theme.alpha(theme.pal.line_hi, 120), 1);
             var lbl_buf: [16]u8 = undefined;
             const lbl = std.fmt.bufPrint(&lbl_buf, "{d:.0}", .{peak * (1.0 - @as(f64, @floatFromInt(g)) / 4.0)}) catch "";
-            p.textRight(lbl, .ui_label, theme.pal.text_mute, plot.x - 6, y - 6);
+            p.textRight(lbl, .ui_label, theme.pal.text_mute, plot.x - 12, y - 6);
         }
         if (app.history.len >= 2) {
             const now = util.nowMs(app.io);
@@ -1143,10 +1228,13 @@ pub const App = struct {
         const avg = if (app.history.len > 0) avg_sum / @as(f64, @floatFromInt(app.history.len)) else 0;
         p.text("NOW", .ui_label, theme.pal.text_mute, 1308, 112);
         p.textRight(util.fmtF(&now_buf, app.anim_decode, 1), .mono_bold, theme.pal.violet, 1332, 126);
+        // No samples, no statistics: "PEAK 0.0" invites the reading that the model
+        // measured zero rather than that nothing has run.
+        const has_hist = app.history.len > 0;
         p.text("PEAK", .ui_label, theme.pal.text_mute, 1308, 158);
-        p.textRight(util.fmtF(&pk_buf, peak_raw, 1), .mono_bold, theme.pal.magenta, 1332, 172);
+        if (has_hist) p.textRight(util.fmtF(&pk_buf, peak_raw, 1), .mono_bold, theme.pal.text_dim, 1332, 172) else p.textRight("—", .mono_bold, theme.pal.text_mute, 1332, 172);
         p.text("AVG", .ui_label, theme.pal.text_mute, 1308, 204);
-        p.textRight(util.fmtF(&avg_buf, avg, 1), .mono_bold, theme.pal.cyan, 1332, 218);
+        if (has_hist) p.textRight(util.fmtF(&avg_buf, avg, 1), .mono_bold, theme.pal.text_dim, 1332, 218) else p.textRight("—", .mono_bold, theme.pal.text_mute, 1332, 218);
 
         // memory: device (NVML) and host (Win32) side by side
         p.panel(356, 410, 430, 206, 14, theme.pal.panel_hi, theme.pal.panel_sunk, theme.pal.line, null);
@@ -1196,15 +1284,17 @@ pub const App = struct {
         }
 
         p.line(374, 524, 768, 524, theme.pal.line, 1);
-        // left column: what the engine claims about device memory
+        // left column: what the engine claims about device memory. One colour for
+        // three numbers of the same kind, and the unit on every one of them: the
+        // bare "cache 4.0" said nothing about what 4.0 was.
         if (snap.mem_active > 0 or snap.mem_limit > 0) {
             var abuf: [32]u8 = undefined;
             var cbuf: [32]u8 = undefined;
             var pbuf: [32]u8 = undefined;
             var gbuf: [16]u8 = undefined;
-            p.text(std.fmt.bufPrint(&abuf, "engine active {s}", .{util.fmtGiB(&gbuf, snap.mem_active)}) catch "", .mono, theme.pal.violet, 374, 532);
-            p.text(std.fmt.bufPrint(&cbuf, "cache {s}", .{util.fmtGiB(&gbuf, snap.mem_cache)}) catch "", .mono, theme.pal.cyan, 374, 548);
-            p.text(std.fmt.bufPrint(&pbuf, "peak {s} GiB", .{util.fmtGiB(&gbuf, snap.mem_peak)}) catch "", .mono, theme.pal.magenta, 374, 564);
+            p.text(std.fmt.bufPrint(&abuf, "engine active {s} GiB", .{util.fmtGiB(&gbuf, snap.mem_active)}) catch "", .mono, theme.pal.text_dim, 374, 532);
+            p.text(std.fmt.bufPrint(&cbuf, "cache {s} GiB", .{util.fmtGiB(&gbuf, snap.mem_cache)}) catch "", .mono, theme.pal.text_dim, 374, 548);
+            p.text(std.fmt.bufPrint(&pbuf, "peak {s} GiB", .{util.fmtGiB(&gbuf, snap.mem_peak)}) catch "", .mono, theme.pal.text_dim, 374, 564);
         } else {
             p.text("engine reports no device memory on this backend;", .ui_small, theme.pal.text_mute, 374, 548);
             p.text("the NVML figures above are the real framebuffer.", .ui_small, theme.pal.text_mute, 374, 562);
@@ -1222,22 +1312,25 @@ pub const App = struct {
         } else if (app.attached_port != null) {
             p.text("attached — RSS unknown", .ui_small, theme.pal.text_mute, 596, 532);
             p.text("(server started outside the GUI)", .ui_small, theme.pal.text_mute, 596, 548);
-        } else {
-            p.text("serve process not running", .ui_small, theme.pal.text_mute, 596, 532);
         }
         if (gi.ok) {
-            var name_buf: [96]u8 = undefined;
-            const gname = std.fmt.bufPrint(&name_buf, "{s}", .{gi.name}) catch "";
-            p.textRight(gname, .ui_small, theme.pal.text_mute, 768, 584);
+            // The driver's full marketing string ("… (6144-core Blackwell RTX GPU)")
+            // is a spec sheet in a status row; the card name is the part you read.
+            const cut = std.mem.indexOf(u8, gi.name, " (") orelse gi.name.len;
+            p.textRight(gi.name[0..cut], .ui_small, theme.pal.text_mute, 768, 584);
         }
 
-        // tiles
+        // counters
         p.panel(802, 410, 546, 206, 14, theme.pal.panel_hi, theme.pal.panel_sunk, theme.pal.line, null);
         app.label(p, "LIVE COUNTERS", 820, 426);
         const probe_hot = app.hover == .probe;
         const probe_live = live or app.attached_port != null;
-        p.panel(1236, 424, 96, 20, 10, if (probe_hot and probe_live) theme.alpha(theme.pal.violet, 90) else theme.pal.panel_sunk, theme.pal.panel_sunk, if (probe_live) theme.alpha(theme.pal.violet, 150) else theme.pal.line, null);
-        p.textCentered("TEST PROMPT", .ui_label, if (probe_live) (if (probe_hot) theme.pal.text else theme.pal.violet) else theme.pal.text_mute, 1284, 429);
+        // An action that cannot run is not drawn. A dimmed dead control is worse than
+        // an absent one: it promises a request line that will never appear.
+        if (probe_live) {
+            p.panel(1236, 424, 96, 20, 10, if (probe_hot) theme.alpha(theme.pal.violet, 90) else theme.pal.panel_sunk, theme.pal.panel_sunk, theme.alpha(theme.pal.violet, 150), null);
+            p.textIn("TEST PROMPT", .ui_label, if (probe_hot) theme.pal.text else theme.pal.violet, 1236, 424, 96, 20);
+        }
         var tvals: [8][24]u8 = undefined;
         var tnums: [8][24]u8 = undefined;
         var ttexts: [8][]const u8 = undefined;
@@ -1250,14 +1343,21 @@ pub const App = struct {
         ttexts[6] = std.fmt.bufPrint(&tvals[6], "{d}%", .{gi.util_gpu}) catch "—";
         ttexts[7] = std.fmt.bufPrint(&tvals[7], "{d} °C", .{gi.temp_c}) catch "—";
         const names = [_][]const u8{ "RUNNING", "WAITING", "PROMPT TOK", "GEN TOK", "MTP ACC", "ROUNDS", "GPU UTIL", "GPU TEMP" };
-        const colors = [_]theme.Color{ theme.pal.violet, theme.pal.amber, theme.pal.text_dim, theme.pal.violet, theme.pal.magenta, theme.pal.cyan, theme.pal.cyan, theme.pal.amber };
+        // One accent for the number that means "work in flight", neutral for the rest,
+        // and colour only where a threshold is actually crossed. Eight different hues
+        // on eight numbers encodes nothing you can read back.
+        const colors = [_]theme.Color{
+            theme.pal.violet, theme.pal.text, theme.pal.text,         theme.pal.text,
+            theme.pal.text,   theme.pal.text, theme.utilColor(gi.util_gpu), theme.utilColor(gi.temp_c),
+        };
         for (0..8) |i| {
             const r = Rect{
                 .x = 820 + @as(f32, @floatFromInt(i % 4)) * 130,
-                .y = 444 + @as(f32, @floatFromInt(i / 4)) * 78,
+                .y = 444 + @as(f32, @floatFromInt(i / 4)) * 76,
                 .w = 120,
-                .h = 68,
+                .h = 62,
             };
+            if (i == 4) p.line(820, 518, 1332, 518, theme.pal.line, 1);
             const show = if (i >= 6) gi.ok else live;
             app.tile(p, r, names[i], if (show) ttexts[i] else "—", if (show) colors[i] else theme.pal.text_mute);
         }
@@ -1265,16 +1365,32 @@ pub const App = struct {
         // log
         p.panel(356, 632, 992, 216, 14, theme.pal.panel_hi, theme.pal.panel_sunk, theme.pal.line, null);
         app.label(p, "SERVER LOG", 374, 648);
-        if (app.server) |s| {
+        // Right side of the log header: the action status when there is one ("load
+        // failed: …", "skin: PHOSPHOR", rescan counts), otherwise the log file. That
+        // slot used to say "idle", which the empty state below now says in a sentence;
+        // and setStatus() had no home at all before this.
+        if (app.status_len > 0) {
+            const st = app.status_buf[0..app.status_len];
+            if (p.textWidth(st, .ui_small, 0) <= 430)
+                p.textRight(st, .ui_small, app.status_color, 1330, 648)
+            else
+                p.textFit(st, .ui_small, app.status_color, 900, 648, 430);
+        } else if (app.server) |s| {
             p.textRight(s.log_path, .ui_small, theme.pal.text_mute, 1330, 648);
-        } else {
-            p.textRight("idle", .ui_small, theme.pal.text_mute, 1330, 648);
         }
         p.line(374, 670, 1330, 670, theme.pal.line, 1);
 
         const log_area = Rect{ .x = 374, .y = 676, .w = 956, .h = 160 };
         if (app.log_len == 0) {
-            p.text("Serve output lands here: load progress, warnings and the request line.", .ui_small, theme.pal.text_mute, log_area.x, log_area.y + 6);
+            var hint_buf: [192]u8 = undefined;
+            const hint: []const u8 = if (app.demo)
+                "Sample frame — the numbers above are invented, no server was launched."
+            else if (app.server != null)
+                "No output yet — the engine is loading."
+            else if (app.attached_port) |aport| std.fmt.bufPrint(&hint_buf, "Attached to 127.0.0.1:{d}. Requests and warnings appear here.", .{aport}) catch ""
+            else if (app.currentModel()) |m| std.fmt.bufPrint(&hint_buf, "Nothing running. LOAD starts {s} on :{d}.", .{ m.name, m.profile.port }) catch ""
+            else "Nothing running.";
+            p.textFit(hint, .ui_small, theme.pal.text_mute, log_area.x, log_area.y + 6, log_area.w);
         } else {
             var lines: [14][]const u8 = undefined;
             var n: usize = 0;
@@ -1349,46 +1465,47 @@ pub const App = struct {
         const border = if (selected) theme.alpha(accent, 200) else theme.pal.line;
         p.panel(c.x, c.y, c.w, c.h, 10, if (selected) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, border, if (selected) accent else null);
 
-        p.fillCircle(c.x + 16, c.y + 14, 4, accent);
-        if (loading) p.glow(c.x + 16, c.y + 14, 12, 12, theme.pal.amber, 90);
-        p.textFit(m.name, .ui_bold, theme.pal.text, c.x + 28, c.y + 5, c.w - 64);
-        var port_buf: [16]u8 = undefined;
-        const port_text = std.fmt.bufPrint(&port_buf, ":{d}", .{m.profile.port}) catch "";
-        p.textRight(port_text, .mono, theme.pal.text_mute, c.x + c.w - 12, c.y + 5);
-
+        p.fillCircle(c.x + 16, c.y + 18, 4, accent);
+        if (loading) p.glow(c.x + 16, c.y + 18, 12, 12, theme.pal.amber, 90);
+        // No name and no port here: the selector bar directly above already carries
+        // both, and reading the same string twice in 40px is not a heading.
         var fam_buf: [64]u8 = undefined;
         const fam = if (m.quant.len > 0)
             std.fmt.bufPrint(&fam_buf, "{s} · {s}", .{ m.family, m.quant }) catch m.family
         else
             m.family;
-        p.textFit(fam, .ui_small, theme.pal.text_mute, c.x + 28, c.y + 23, c.w - 40);
+        p.textFit(fam, .ui_small, theme.pal.text_dim, c.x + 28, c.y + 14, c.w - 40);
         var size_buf: [32]u8 = undefined;
         var meta_buf: [128]u8 = undefined;
         const size = util.fmtBytes(&size_buf, m.bytes);
         const meta = std.fmt.bufPrint(&meta_buf, "{s} · {d} shards", .{ size, m.shards }) catch size;
-        p.textFit(meta, .ui_small, theme.pal.text_dim, c.x + 14, c.y + 39, c.w - 28);
+        p.textFit(meta, .ui_small, theme.pal.text_mute, c.x + 28, c.y + 32, c.w - 40);
 
         const br = app.loadRect(i);
         const attached = serving and app.server == null and app.attached_port != null;
         const hot = (app.hover == .load or app.hover == .unload) and app.hover_index == i;
         if (serving) {
             p.panel(br.x, br.y, br.w, br.h, 7, theme.over(theme.pal.red, theme.pal.panel, if (hot) 90 else 60), theme.pal.panel_sunk, theme.alpha(theme.pal.red, 160), null);
-            p.textCentered("UNLOAD", .ui_label, theme.pal.red, br.x + br.w / 2, br.y + br.h / 2 - 5);
+            p.textIn("UNLOAD", .ui_label, theme.pal.red, br.x, br.y, br.w, br.h);
         } else {
             p.panel(br.x, br.y, br.w, br.h, 7, theme.alpha(theme.pal.violet, if (hot) 255 else 200), theme.alpha(theme.pal.violet_deep, 200), theme.alpha(theme.pal.violet, 255), null);
-            p.textCentered("LOAD", .ui_label, theme.pal.on_accent, br.x + br.w / 2, br.y + br.h / 2 - 5);
+            p.textIn("LOAD", .ui_label, theme.pal.on_accent, br.x, br.y, br.w, br.h);
         }
 
         var state_buf: [64]u8 = undefined;
-        const state_line = if (loading)
-            std.fmt.bufPrint(&state_buf, "loading · {d}s", .{@divTrunc(util.nowMs(app.io) - app.server.?.started_ms, 1000)}) catch ""
-        else if (attached)
-            std.fmt.bufPrint(&state_buf, "attached · {d} lanes · ctx {d}", .{ m.profile.parallel, m.profile.context }) catch ""
-        else if (serving)
-            std.fmt.bufPrint(&state_buf, "{d} lanes · ctx {d}", .{ m.profile.parallel, m.profile.context }) catch ""
-        else
-            std.fmt.bufPrint(&state_buf, "{s}", .{if (m.drafter.len > 0) "drafter paired" else "no drafter"}) catch "";
-        p.textFit(state_line, .ui_small, if (serving or loading) accent else theme.pal.text_mute, br.x + br.w + 8, br.y + 4, c.x + c.w - (br.x + br.w + 16));
+        // Nothing to say when nothing is serving: the drafter is already a row in
+        // SERVE PLAN, so "drafter paired" beside LOAD only repeated it.
+        var state_line: ?[]const u8 = null;
+        if (loading) {
+            state_line = std.fmt.bufPrint(&state_buf, "loading · {d}s", .{@divTrunc(util.nowMs(app.io) - app.server.?.started_ms, 1000)}) catch null;
+        } else if (attached) {
+            state_line = std.fmt.bufPrint(&state_buf, "attached · {d} lanes · ctx {d}", .{ m.profile.parallel, m.profile.context }) catch null;
+        } else if (serving) {
+            state_line = std.fmt.bufPrint(&state_buf, "{d} lanes · ctx {d}", .{ m.profile.parallel, m.profile.context }) catch null;
+        }
+        // The state line sits on the meta row, right-aligned: the button now spans the
+        // card, so there is no room beside it.
+        if (state_line) |sl| p.textRight(sl, .ui_small, accent, c.x + c.w - 12, c.y + 32);
     }
 
     /// The open model list: an opaque popup over the card and plan area. Text queued by
@@ -1438,10 +1555,9 @@ pub const App = struct {
         p.panel(px, py, 560, 430, 16, theme.pal.panel_sunk, theme.pal.panel_sunk, theme.pal.panel_sunk, null);
         p.panel(px, py, 560, 430, 16, theme.pal.panel_hi, theme.pal.panel_sunk, theme.alpha(theme.pal.violet, 180), theme.pal.violet);
         app.label(p, "APPEARANCE", px + 28, py + 22);
-        const title_w = p.textWidth("APPEARANCE", .ui_label, 1);
-        p.text("skin", .ui_small, theme.pal.text_mute, px + 28 + title_w + 14, py + 24);
-        p.textRight("saved to settings.json", .ui_small, theme.pal.text_mute, px + 532, py + 24);
-        p.text("Pick a chassis. The window repaints immediately and the choice persists.", .ui_small, theme.pal.text_dim, px + 28, py + 50);
+        // No "saved to settings.json" and no "the window repaints immediately": the
+        // first is a file the user never handles, the second is what a click is.
+        p.text("Pick a chassis. Applies at once.", .ui_small, theme.pal.text_dim, px + 28, py + 50);
 
         for (theme.themes, 0..) |t, i| {
             const r = settingsRow(i);
@@ -1455,7 +1571,8 @@ pub const App = struct {
             }
             p.text(t.name, .ui_bold, if (active) t.pal.violet else theme.pal.text, r.x + 150, r.y + 13);
             p.text(t.blurb, .ui_small, theme.pal.text_mute, r.x + 150, r.y + 33);
-            if (active) p.textRight("ACTIVE", .ui_label, t.pal.violet, r.x + r.w - 14, r.y + 14);
+            // the accent border already says which one is active; a second "ACTIVE"
+            // pill says it again in the loudest type in the row
         }
 
         p.text("Esc or click outside to close", .ui_small, theme.pal.text_mute, px + 28, py + 402);
