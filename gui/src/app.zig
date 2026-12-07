@@ -231,16 +231,6 @@ pub const App = struct {
         return false;
     }
 
-    /// How many catalog entries declare this port. More than one means the port is
-    /// not a usable key -- the paint marks it instead of pretending to know.
-    pub fn portClaims(app: *const App, port: u16) usize {
-        var n: usize = 0;
-        for (app.cat.models) |m| if (m.profile.port == port) {
-            n += 1;
-        };
-        return n;
-    }
-
     pub fn servingIndex(app: *const App) ?usize {
         if (app.server) |s| return s.model_index;
         if (app.attached_port) |port| {
@@ -310,8 +300,13 @@ pub const App = struct {
         // die on bind; catch that before spending 30 s on the load
         var probe: stats.Snapshot = .{};
         if (stats.poll(&app.client, app.snap_arena.allocator(), m.profile.port, &probe)) {
-            var buf: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "port {d} is already serving — unload it or change PORT", .{m.profile.port}) catch "port in use";
+            // Two entries may legitimately share a port (they are mutually exclusive
+            // loads), so say which model already owns it instead of just "busy".
+            var buf: [160]u8 = undefined;
+            const msg = if (probe.model.len > 0)
+                std.fmt.bufPrint(&buf, ":{d} is already serving {s}", .{ m.profile.port, probe.model }) catch "port in use"
+            else
+                std.fmt.bufPrint(&buf, ":{d} is already in use", .{m.profile.port}) catch "port in use";
             app.setStatus(msg, theme.pal.amber);
             return;
         }
@@ -1027,7 +1022,7 @@ pub const App = struct {
                             rows += 1;
                             @memcpy(line[0..word.len], word);
                             llen = word.len;
-                            if (rows == 4) {
+                            if (rows == 5) {
                                 truncated = true;
                                 llen = 0;
                                 break;
@@ -1040,7 +1035,7 @@ pub const App = struct {
                             fy += 13;
                             rows += 1;
                             llen = 0;
-                            if (rows == 4) {
+                            if (rows == 5) {
                                 truncated = true;
                                 break;
                             }
@@ -1048,9 +1043,9 @@ pub const App = struct {
                             llen = cand.len;
                         }
                     }
-                    // Four rows is all the space above ENVIRONMENT's rule: a fifth
-                    // would draw through it.
-                    if (llen > 0 and rows < 4) {
+                    // Five rows fit above ENVIRONMENT's rule (y 389..454, rule at 470);
+                    // a sixth plus the ellipsis would draw through it.
+                    if (llen > 0 and rows < 5) {
                         p.textFit(line[0..llen], .mono_small, theme.pal.text_dim, 38, fy, 292);
                         fy += 13;
                     }
@@ -1062,7 +1057,7 @@ pub const App = struct {
                 // plan and the launch fields, and gives the overrides a heading of their
                 // own instead of hanging off FLAGS.
                 if (show_env) {
-                    const env_top = rg.plan_y + 196;
+                    const env_top = rg.plan_y + 220;
                     p.line(24, env_top - 12, 332, env_top - 12, theme.pal.line, 1);
                     var lbl_buf: [40]u8 = undefined;
                     const env_lbl = if (m.profile.env.len == 0)
@@ -1530,8 +1525,7 @@ pub const App = struct {
         const name_x = bar_r.x + 28;
         const name_w = @max(48.0, (port_right - port_w) - name_x - 10);
         p.textFit(m.name, .ui_bold, theme.pal.text, name_x, p.textTopIn(.ui_bold, bar_r.y, bar_r.h), name_w);
-        const port_c = if (app.portClaims(m.profile.port) > 1) theme.pal.amber else theme.pal.text_mute;
-        p.textRight(port_text, .mono, port_c, port_right, p.textTopIn(.mono, bar_r.y, bar_r.h));
+        p.textRight(port_text, .mono, theme.pal.text_mute, port_right, p.textTopIn(.mono, bar_r.y, bar_r.h));
         p.text(if (app.menu_open) "▲" else "▼", .ui_small, theme.pal.text_dim, chev_x, p.textTopIn(.ui_small, bar_r.y, bar_r.h));
     }
 
@@ -1620,10 +1614,9 @@ pub const App = struct {
             p.textFit(m.name, .ui, theme.pal.text, r.x + 28, r.y + 3, r.w - 96);
             var port_buf: [16]u8 = undefined;
             const port_text = std.fmt.bufPrint(&port_buf, ":{d}", .{m.profile.port}) catch "";
-            // amber port = another entry declares it too, so attach cannot use it as
-            // the identity. Two rows on :8888 was how a Qwen4 server got called "vision".
-            const port_c = if (app.portClaims(m.profile.port) > 1) theme.pal.amber else theme.pal.text_mute;
-            p.textRight(port_text, .mono, port_c, r.x + r.w - 12, r.y + 3);
+            // No warning on a shared port: entries on the same port are mutually
+            // exclusive loads by design, and identity comes from the endpoint.
+            p.textRight(port_text, .mono, theme.pal.text_mute, r.x + r.w - 12, r.y + 3);
             var eng_buf: [64]u8 = undefined;
             if (m.exe.len > 0) {
                 const eng = std.fmt.bufPrint(&eng_buf, "{s}", .{util.basename(m.exe)}) catch "";
