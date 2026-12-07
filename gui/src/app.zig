@@ -961,12 +961,26 @@ pub const App = struct {
                         if (sep == 1) line[llen] = ' ';
                         @memcpy(line[llen + sep ..][0..word.len], word);
                         const cand = line[0 .. llen + sep + word.len];
-                        if (llen > 0 and p.textWidth(cand, .mono_small, 0) > 292) {
-                            p.text(line[0..llen], .mono_small, theme.pal.text_dim, 38, fy);
+                        const cand_w = p.textWidth(cand, .mono_small, 0);
+                        if (llen > 0 and cand_w > 292) {
+                            p.textFit(line[0..llen], .mono_small, theme.pal.text_dim, 38, fy, 292);
                             fy += 13;
                             rows += 1;
                             @memcpy(line[0..word.len], word);
                             llen = word.len;
+                            if (rows == 4) {
+                                truncated = true;
+                                llen = 0;
+                                break;
+                            }
+                        } else if (llen == 0 and cand_w > 292) {
+                            // A single value wider than the column still gets drawn cut,
+                            // never at full width: an unbounded p.text here ran across
+                            // the rail border into the MEMORY panel.
+                            p.textFit(cand, .mono_small, theme.pal.text_dim, 38, fy, 292);
+                            fy += 13;
+                            rows += 1;
+                            llen = 0;
                             if (rows == 4) {
                                 truncated = true;
                                 break;
@@ -975,8 +989,10 @@ pub const App = struct {
                             llen = cand.len;
                         }
                     }
-                    if (llen > 0) {
-                        p.text(line[0..llen], .mono_small, theme.pal.text_dim, 38, fy);
+                    // Four rows is all the space above ENVIRONMENT's rule: a fifth
+                    // would draw through it.
+                    if (llen > 0 and rows < 4) {
+                        p.textFit(line[0..llen], .mono_small, theme.pal.text_dim, 38, fy, 292);
                         fy += 13;
                     }
                     if (truncated) p.text("…", .mono_small, theme.pal.text_mute, 38, fy);

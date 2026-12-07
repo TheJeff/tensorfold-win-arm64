@@ -159,7 +159,15 @@ pub fn flagsBuf(buf: []u8, cat: models.Catalog, m: models.Model) []const u8 {
             const v = argv[i];
             if (!(v.len > 1 and v[0] == '-' and v[1] == '-')) {
                 out.append(oa, ' ') catch break;
-                out.appendSlice(oa, v) catch break;
+                // Paths go in by basename, the same convention the ENGINE and DRAFTER
+                // rows use: "C:/Projects/.../models/Qwen4-…-6.00bpw" is 75 chars and
+                // consumed two whole lines of a 292px column to say nothing the
+                // basename does not.
+                if (std.mem.indexOfAny(u8, v, "/\\") != null) {
+                    out.appendSlice(oa, util.basename(v)) catch break;
+                } else {
+                    out.appendSlice(oa, v) catch break;
+                }
                 i += 1;
             }
         }
