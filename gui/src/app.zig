@@ -209,9 +209,43 @@ pub const App = struct {
         app.engine_version = app.ver_val_buf[0..v.len];
     }
 
+    /// Which catalog entry the endpoint says it is serving. /health, /stats and
+    /// /v1/models all report the name the engine was launched with, so the port
+    /// stops being the identity key: two entries can claim one port, and the first
+    /// match then labels a Qwen4 server as "…-vision".
+    pub fn claimedIndex(app: *const App, reported: []const u8) ?usize {
+        if (reported.len == 0) return null;
+        for (app.cat.models, 0..) |m, i| if (std.ascii.eqlIgnoreCase(m.name, reported)) return i;
+        for (app.cat.models, 0..) |m, i| if (std.ascii.eqlIgnoreCase(util.basename(m.dir), reported)) return i;
+        for (app.cat.models, 0..) |m, i| if (containsNoCase(m.name, reported)) return i;
+        for (app.cat.models, 0..) |m, i| if (containsNoCase(reported, m.name)) return i;
+        return null;
+    }
+
+    fn containsNoCase(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len == 0 or needle.len > haystack.len) return false;
+        var i: usize = 0;
+        while (i + needle.len <= haystack.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+        }
+        return false;
+    }
+
+    /// How many catalog entries declare this port. More than one means the port is
+    /// not a usable key -- the paint marks it instead of pretending to know.
+    pub fn portClaims(app: *const App, port: u16) usize {
+        var n: usize = 0;
+        for (app.cat.models) |m| if (m.profile.port == port) {
+            n += 1;
+        };
+        return n;
+    }
+
     pub fn servingIndex(app: *const App) ?usize {
         if (app.server) |s| return s.model_index;
         if (app.attached_port) |port| {
+            // Believe the endpoint before believing the port.
+            if (app.claimedIndex(app.snap.model)) |i| return i;
             for (app.cat.models, 0..) |m, i| if (m.profile.port == port) return i;
         }
         return null;
@@ -231,7 +265,17 @@ pub const App = struct {
         app.snap = .{};
         app.snap_ok = false;
         if (stats.poll(&app.client, app.snap_arena.allocator(), port, &app.snap)) {
-            app.setStatus("attached to external server", theme.pal.cyan);
+            // Ask the endpoint what it is serving and bind the selection to that,
+            // instead of to whichever entry happens to declare the port first.
+            if (app.claimedIndex(app.snap.model)) |i| {
+                app.selected = i;
+                app.refreshEngineVersion();
+                var msg: [96]u8 = undefined;
+                const line = std.fmt.bufPrint(&msg, "attached · {s}", .{app.snap.model}) catch "attached to external server";
+                app.setStatus(line, theme.pal.cyan);
+            } else {
+                app.setStatus("attached · endpoint did not name a known model", theme.pal.amber);
+            }
             return true;
         }
         app.setStatus("nothing answering on that port", theme.pal.amber);
@@ -406,7 +450,15 @@ pub const App = struct {
                     app.history.push(.{ .t_ms = now, .decode = app.snap.decode_tps, .prefill = app.snap.prefill_tps, .mem = app.snap.mem_active });
                     app.last_sample_ms = now;
                 }
-                app.setStatus("monitoring external server", theme.pal.cyan);
+                // Name what the endpoint says it is serving: "monitoring external
+                // server" ran every tick and overwrote the attach message, so the
+                // header never said which model was actually answering.
+                var st_buf: [96]u8 = undefined;
+                const st: []const u8 = if (app.snap.model.len > 0)
+                    std.fmt.bufPrint(&st_buf, "attached · {s}", .{app.snap.model}) catch "attached"
+                else
+                    "attached";
+                app.setStatus(st, theme.pal.cyan);
             } else {
                 app.snap_ok = false;
                 app.attach_failures += 1;
@@ -483,8 +535,9 @@ pub const App = struct {
 
     /// Row i of the open model list (only meaningful while menu_open): a popup over the
     /// card and plan area below the bar, so it never needs rail space of its own.
+    /// 38px carries the name line plus the family line; 32 overlapped them by 4px.
     fn menuRowRect(i: usize) Rect {
-        return .{ .x = 24, .y = 142 + @as(f32, @floatFromInt(i)) * 34, .w = 308, .h = 32 };
+        return .{ .x = 24, .y = 140 + @as(f32, @floatFromInt(i)) * 40, .w = 308, .h = 38 };
     }
 
     fn loadRect(app: *const App, i: usize) Rect {
@@ -855,17 +908,23 @@ pub const App = struct {
         }
 
         if (app.server != null or app.attached_port != null) {
-            const m = app.cat.models[app.servingIndex() orelse 0];
+            const si = app.servingIndex();
+            const m = app.cat.models[si orelse 0];
+            // When the endpoint names a model the catalog does not hold, print that
+            // name rather than borrowing the port owner's identity.
+            const nm: []const u8 = if (si == null and app.snap.model.len > 0) app.snap.model else m.name;
+            const lanes: u64 = if (si == null and app.snap.lanes > 0) app.snap.lanes else m.profile.parallel;
+            const ctx: u64 = if (si == null and app.snap.ctx_window > 0) app.snap.ctx_window else m.profile.context;
             var up_buf: [64]u8 = undefined;
             const started: i64 = if (app.server) |s| s.started_ms else app.attached_since_ms;
             const up_s: u64 = @intCast(@max(0, @divTrunc(util.nowMs(app.io) - started, 1000)));
             const up = util.fmtDuration(&up_buf, up_s);
             var head2: [192]u8 = undefined;
             const htxt = std.fmt.bufPrint(&head2, "{s}  ·  {s}  ·  {d} lanes  ·  ctx {d}  ·  up {s}", .{
-                m.name,
+                nm,
                 if (app.snap.backend.len > 0) app.snap.backend else "cuda",
-                m.profile.parallel,
-                m.profile.context,
+                lanes,
+                ctx,
                 up,
             }) catch "";
             const room = chip_left - 16 - left_x;
@@ -1096,11 +1155,11 @@ pub const App = struct {
             p.textRight(host, .mono, if (on) theme.pal.violet else theme.pal.text_dim, bd.x + bd.w - 10, p.textCapTopIn(.mono, bd.y, bd.h));
         }
 
-        if (app.attached_port) |port| {
-            var foot_buf: [64]u8 = undefined;
-            const foot = std.fmt.bufPrint(&foot_buf, "monitoring external server · {d}", .{port}) catch "";
-            p.textFit(foot, .ui_small, theme.pal.cyan, 26, 832, 306);
-        } else if (app.server != null) {
+        // Footer: only the case no other element covers. An attached server is
+        // already named by the ATTACHED chip, the header line, the log's status and
+        // its empty-state sentence; a fifth "monitoring external server" here was the
+        // duplicate this pass is meant to remove.
+        if (app.attached_port == null and app.server != null) {
             p.text("server started by this GUI", .ui_small, theme.pal.text_mute, 26, 832);
         }
         // idle draws nothing: the state already appears once, in the log's empty state
@@ -1230,7 +1289,7 @@ pub const App = struct {
             p.area(pts.items, plot.y + plot.h, theme.alpha(theme.pal.violet, 120), theme.alpha(theme.pal.violet, 0), theme.pal.violet, true);
             p.resetClip();
         } else {
-            p.textCentered("no decode samples yet — load a model", .ui_small, theme.pal.text_mute, plot.x + plot.w / 2, plot.y + plot.h / 2);
+            p.textCentered("no decode samples yet", .ui_small, theme.pal.text_mute, plot.x + plot.w / 2, plot.y + plot.h / 2);
         }
         p.text("5 min", .ui_label, theme.pal.text_mute, plot.x, plot.y + plot.h + 8);
         p.textRight("now", .ui_label, theme.pal.text_mute, plot.x + plot.w, plot.y + plot.h + 8);
@@ -1459,13 +1518,21 @@ pub const App = struct {
         const serving = if (app.servingIndex()) |si| si == app.selected else false;
         const loading = serving and app.server != null and app.server.?.state == .loading;
         const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
-        p.fillCircle(bar_r.x + 16, bar_r.y + 15, 4, accent);
-        if (loading) p.glow(bar_r.x + 16, bar_r.y + 15, 12, 12, theme.pal.amber, 90);
-        p.textFit(m.name, .ui_bold, theme.pal.text, bar_r.x + 28, bar_r.y + 9, bar_r.w - 88);
+        p.fillCircle(bar_r.x + 16, bar_r.y + bar_r.h / 2, 4, accent);
+        if (loading) p.glow(bar_r.x + 16, bar_r.y + bar_r.h / 2, 12, 12, theme.pal.amber, 90);
+        // The port and the chevron own the right end; the name is fitted to what is
+        // actually left. At a fixed w-88 it ran into ":8888" and read "…vis…8888".
         var port_buf: [16]u8 = undefined;
         const port_text = std.fmt.bufPrint(&port_buf, ":{d}", .{m.profile.port}) catch "";
-        p.textRight(port_text, .mono, theme.pal.text_mute, bar_r.x + bar_r.w - 34, bar_r.y + 10);
-        p.text(if (app.menu_open) "▲" else "▼", .ui_small, theme.pal.text_dim, bar_r.x + bar_r.w - 24, bar_r.y + 10);
+        const chev_x = bar_r.x + bar_r.w - 20;
+        const port_right = chev_x - 8;
+        const port_w = p.textWidth(port_text, .mono, 0);
+        const name_x = bar_r.x + 28;
+        const name_w = @max(48.0, (port_right - port_w) - name_x - 10);
+        p.textFit(m.name, .ui_bold, theme.pal.text, name_x, p.textTopIn(.ui_bold, bar_r.y, bar_r.h), name_w);
+        const port_c = if (app.portClaims(m.profile.port) > 1) theme.pal.amber else theme.pal.text_mute;
+        p.textRight(port_text, .mono, port_c, port_right, p.textTopIn(.mono, bar_r.y, bar_r.h));
+        p.text(if (app.menu_open) "▲" else "▼", .ui_small, theme.pal.text_dim, chev_x, p.textTopIn(.ui_small, bar_r.y, bar_r.h));
     }
 
     /// The selected model's card: the only card in the rail. Same content the old
@@ -1494,7 +1561,11 @@ pub const App = struct {
         var size_buf: [32]u8 = undefined;
         var meta_buf: [128]u8 = undefined;
         const size = util.fmtBytes(&size_buf, m.bytes);
-        const meta = std.fmt.bufPrint(&meta_buf, "{s} · {d} shards", .{ size, m.shards }) catch size;
+        // "0 shards" reads as a defect; a single-file checkpoint just has none to name.
+        const meta = if (m.shards > 0)
+            std.fmt.bufPrint(&meta_buf, "{s} · {d} shards", .{ size, m.shards }) catch size
+        else
+            size;
         p.textFit(meta, .ui_small, theme.pal.text_mute, c.x + 28, c.y + 32, c.w - 40);
 
         const br = app.loadRect(i);
@@ -1534,7 +1605,8 @@ pub const App = struct {
         // the last row half-clipped (the popup's edge falls mid-line).
         const g = railGeom(app);
         const n = app.cat.models.len;
-        const cover_bottom = @max(142 + @as(f32, @floatFromInt(n)) * 34 + 4, g.plan_y + 53);
+        const last = menuRowRect(if (n > 0) n - 1 else 0);
+        const cover_bottom = @max(last.y + last.h + 6, g.plan_y + 53);
         p.rect(12, 138, 332, cover_bottom - 138, theme.pal.bg_bot);
         for (app.cat.models, 0..) |m, i| {
             const r = menuRowRect(i);
@@ -1544,17 +1616,20 @@ pub const App = struct {
             const sel = app.selected == i;
             const hot = app.hover == .select_model and app.hover_index == i;
             p.panel(r.x, r.y, r.w, r.h, 8, if (sel or hot) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (sel) theme.alpha(accent, 200) else if (hot) theme.pal.line_hi else theme.pal.line, if (sel) accent else null);
-            p.fillCircle(r.x + 16, r.y + 14, 4, accent);
-            p.textFit(m.name, .ui, theme.pal.text, r.x + 28, r.y + 5, r.w - 96);
+            p.fillCircle(r.x + 16, r.y + 12, 4, accent);
+            p.textFit(m.name, .ui, theme.pal.text, r.x + 28, r.y + 3, r.w - 96);
             var port_buf: [16]u8 = undefined;
             const port_text = std.fmt.bufPrint(&port_buf, ":{d}", .{m.profile.port}) catch "";
-            p.textRight(port_text, .mono, theme.pal.text_mute, r.x + r.w - 12, r.y + 5);
+            // amber port = another entry declares it too, so attach cannot use it as
+            // the identity. Two rows on :8888 was how a Qwen4 server got called "vision".
+            const port_c = if (app.portClaims(m.profile.port) > 1) theme.pal.amber else theme.pal.text_mute;
+            p.textRight(port_text, .mono, port_c, r.x + r.w - 12, r.y + 3);
             var eng_buf: [64]u8 = undefined;
             if (m.exe.len > 0) {
                 const eng = std.fmt.bufPrint(&eng_buf, "{s}", .{util.basename(m.exe)}) catch "";
-                p.textFit(eng, .ui_small, theme.pal.text_dim, r.x + 28, r.y + 19, r.w - 48);
+                p.textFit(eng, .ui_small, theme.pal.text_dim, r.x + 28, r.y + 23, r.w - 48);
             } else {
-                p.textFit(m.family, .ui_small, theme.pal.text_dim, r.x + 28, r.y + 19, r.w - 48);
+                p.textFit(m.family, .ui_small, theme.pal.text_dim, r.x + 28, r.y + 23, r.w - 48);
             }
         }
     }
