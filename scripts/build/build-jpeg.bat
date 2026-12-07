@@ -21,7 +21,7 @@ set "CMAKE=%VS%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe
 set "NINJA=%VS%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
 
 if "%TJ_VER%"=="" set "TJ_VER=3.1.4.1"
-if "%LIBDIR%"=="" set "LIBDIR=%ROOT%\tensorfold\zig-out-v126\native\lib"
+if "%LIBDIR%"=="" set "LIBDIR=%ROOT%\tensorfold\zig-out-v138\native\lib"
 
 set "DL=%ROOT%\downloads"
 set "SRC=%DL%\libjpeg-turbo-%TJ_VER%"
