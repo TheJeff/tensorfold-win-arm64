@@ -13,7 +13,7 @@ pub const EnvVar = struct { key: []const u8, value: []const u8 };
 /// not a rebuild of the GUI.
 pub const default_argv = [_][]const u8{
     "serve",              "{dir}",              "--name",             "{name}",
-    "--host",             "127.0.0.1",          "--port",             "{port}",
+    "--host",             "{host}",             "--port",             "{port}",
     "--parallel",         "{parallel}",         "--context",          "{context}",
     "--prompt-cache-gib", "{cache_gib}",        "--dashboard",        "--metrics-open",
     "{extra_args}",
@@ -26,6 +26,8 @@ pub const Profile = struct {
     parallel: u32 = 4,
     context: u32 = 131072,
     cache_gib: u32 = 4,
+    /// Launch with --host 0.0.0.0 instead of 127.0.0.1 (LAN/tailnet exposure).
+    bind_all: bool = false,
     env: []const EnvVar = &.{},
     extra_args: []const []const u8 = &.{},
     /// Empty means "use the catalog template". Set it to give one model its own command.
@@ -296,6 +298,9 @@ fn applyConfig(a: std.mem.Allocator, io: std.Io, root: []const u8, models: []Mod
                     if (objGet(item, "cache_gib")) |v| if (v == .integer) {
                         m.profile.cache_gib = @intCast(@max(0, @min(256, v.integer)));
                     };
+                    if (objGet(item, "bind_all")) |v| if (v == .bool) {
+                        m.profile.bind_all = v.bool;
+                    };
                     if (objGet(item, "drafter")) |v| if (v == .string) {
                         m.drafter = v.string;
                     };
@@ -354,6 +359,10 @@ pub fn save(a: std.mem.Allocator, io: std.Io, cat: Catalog) void {
     w.print("{{\n  \"exe\": \"{s}\",\n  \"models\": [\n", .{cat.exe}) catch return;
     for (cat.models, 0..) |m, i| {
         w.print("    {{\n      \"dir\": \"{s}\",\n      \"port\": {d},\n      \"parallel\": {d},\n      \"context\": {d},\n      \"cache_gib\": {d},\n", .{ m.dir, m.profile.port, m.profile.parallel, m.profile.context, m.profile.cache_gib }) catch return;
+        if (m.profile.bind_all) w.print("      \"bind_all\": true,\n", .{}) catch return;
+        // Round-trip the per-model engine pin, or a Save silently strips it and the
+        // next launch uses the catalog exe (the same drift class argv guards against).
+        if (m.exe.len > 0) w.print("      \"exe\": \"{s}\",\n", .{m.exe}) catch return;
         if (m.drafter.len > 0) w.print("      \"drafter\": \"{s}\",\n", .{m.drafter}) catch return;
         w.print("      \"env\": {{", .{}) catch return;
         for (m.profile.env, 0..) |e, j| {

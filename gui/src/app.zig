@@ -29,6 +29,7 @@ pub const Action = enum {
     edit_parallel,
     edit_context,
     edit_cache,
+    bind_toggle,
     rescan,
     probe,
     settings,
@@ -470,6 +471,12 @@ pub const App = struct {
         return .{ .x = x, .y = y, .w = 146, .h = 56 };
     }
 
+    /// The bind-address row under the launch fields: checked launches with
+    /// --host 0.0.0.0 instead of 127.0.0.1 (the {host} placeholder's source).
+    fn bindRect() Rect {
+        return .{ .x = 24, .y = 810, .w = 308, .h = 22 };
+    }
+
     fn settingsBtn() Rect {
         return .{ .x = W - 164, .y = 12, .w = 36, .h = 28 };
     }
@@ -530,6 +537,8 @@ pub const App = struct {
         }
         const sb = settingsBtn();
         if (sb.has(x, y)) return .{ .action = .settings, .index = 0, .rect = sb };
+        const bind_r = bindRect();
+        if (bind_r.has(x, y)) return .{ .action = .bind_toggle, .index = 0, .rect = bind_r };
         const rescan_r = Rect{ .x = 24, .y = 632, .w = 308, .h = 22 };
         if (rescan_r.has(x, y)) return .{ .action = .rescan, .index = 0, .rect = rescan_r };
         const probe_r = Rect{ .x = 1236, .y = 424, .w = 96, .h = 20 };
@@ -591,6 +600,14 @@ pub const App = struct {
                 };
                 const s2 = std.fmt.bufPrint(&app.edit_buf, "{d}", .{value}) catch app.edit_buf[0..0];
                 app.edit_len = s2.len;
+            },
+            .bind_toggle => {
+                const m = app.currentModel() orelse return;
+                m.profile.bind_all = !m.profile.bind_all;
+                models.save(app.cat_arena.allocator(), app.io, app.cat);
+                var b: [96]u8 = undefined;
+                const msg = std.fmt.bufPrint(&b, "bind {s} saved", .{if (m.profile.bind_all) "0.0.0.0" else "127.0.0.1"}) catch "bind saved";
+                app.setStatus(msg, theme.pal.violet);
             },
             .rescan => app.rescan(),
             .probe => app.sendProbe(),
@@ -934,14 +951,31 @@ pub const App = struct {
             }
         }
 
+        // bind-address checkbox: launch on 0.0.0.0 instead of loopback-only
+        if (app.currentModel()) |m| {
+            const bd = bindRect();
+            const on = m.profile.bind_all;
+            const hot = app.hover == .bind_toggle;
+            p.panel(bd.x, bd.y, bd.w, bd.h, 6, if (hot or on) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (on) theme.alpha(theme.pal.violet, 180) else if (hot) theme.pal.line_hi else theme.pal.line, null);
+            p.panel(bd.x + 10, bd.y + 4, 14, 14, 3, if (on) theme.alpha(theme.pal.violet, 230) else theme.pal.panel_sunk, theme.pal.panel_sunk, theme.pal.line, null);
+            if (on) {
+                p.line(bd.x + 13, bd.y + 11, bd.x + 16, bd.y + 14, theme.pal.on_accent, 2);
+                p.line(bd.x + 16, bd.y + 14, bd.x + 22, bd.y + 6, theme.pal.on_accent, 2);
+            }
+            p.text("BIND 0.0.0.0", .ui_label, if (on) theme.pal.violet else theme.pal.text_mute, bd.x + 34, bd.y + 7);
+            var host_buf: [16]u8 = undefined;
+            const host = std.fmt.bufPrint(&host_buf, "{s}", .{if (on) "0.0.0.0" else "127.0.0.1"}) catch "";
+            p.textRight(host, .mono, if (on) theme.pal.violet else theme.pal.text_dim, bd.x + bd.w - 10, bd.y + 7);
+        }
+
         if (app.attached_port) |port| {
             var foot_buf: [64]u8 = undefined;
             const foot = std.fmt.bufPrint(&foot_buf, "monitoring external server · {d}", .{port}) catch "";
-            p.textFit(foot, .ui_small, theme.pal.cyan, 38, 828, 280);
+            p.textFit(foot, .ui_small, theme.pal.cyan, 38, 832, 280);
         } else if (app.server != null) {
-            p.text("server started by this GUI", .ui_small, theme.pal.text_mute, 38, 828);
+            p.text("server started by this GUI", .ui_small, theme.pal.text_mute, 38, 832);
         } else {
-            p.text("idle — LOAD starts a server with these settings", .ui_small, theme.pal.text_mute, 38, 828);
+            p.text("idle — LOAD starts a server with these settings", .ui_small, theme.pal.text_mute, 38, 832);
         }
 
         // ---- telemetry -----------------------------------------------------

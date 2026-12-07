@@ -27,13 +27,14 @@ const Ctx = struct {
     parallel: []const u8,
     context: []const u8,
     cache_gib: []const u8,
+    host: []const u8,
 
     fn value(c: Ctx, key: []const u8) ?[]const u8 {
         const table = .{
             .{ "dir", c.dir },           .{ "name", c.name },
             .{ "root", c.root },         .{ "port", c.port },
             .{ "parallel", c.parallel }, .{ "context", c.context },
-            .{ "cache_gib", c.cache_gib },
+            .{ "cache_gib", c.cache_gib }, .{ "host", c.host },
         };
         inline for (table) |row| {
             if (std.mem.eql(u8, key, row[0])) return row[1];
@@ -51,6 +52,7 @@ fn ctxFor(a: std.mem.Allocator, cat: models.Catalog, m: models.Model) !Ctx {
         .parallel = try std.fmt.allocPrint(a, "{d}", .{m.profile.parallel}),
         .context = try std.fmt.allocPrint(a, "{d}", .{m.profile.context}),
         .cache_gib = try std.fmt.allocPrint(a, "{d}", .{m.profile.cache_gib}),
+        .host = if (m.profile.bind_all) "0.0.0.0" else "127.0.0.1",
     };
 }
 
