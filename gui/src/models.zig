@@ -40,6 +40,9 @@ pub const Model = struct {
     bytes: u64 = 0,
     shards: u32 = 0,
     drafter: []const u8 = "",
+    /// Empty means "the catalog's exe". Set per model when a checkpoint needs its own
+    /// engine install (e.g. a port branch like zig-out-v138-fitq beside zig-out-v127).
+    exe: []const u8 = "",
     profile: Profile = .{},
 };
 
@@ -294,6 +297,12 @@ fn applyConfig(a: std.mem.Allocator, io: std.Io, root: []const u8, models: []Mod
                     };
                     if (objGet(item, "drafter")) |v| if (v == .string) {
                         m.drafter = v.string;
+                    };
+                    if (objGet(item, "exe")) |v| if (v == .string) {
+                        // A model's own engine install: overrides the catalog exe for
+                        // this model only, so engine branches (v127, v138, v138-fitq)
+                        // can serve beside each other from one list.
+                        m.exe = v.string;
                     };
                     if (objGet(item, "env")) |env| switch (env) {
                         .object => |o| {

@@ -90,7 +90,9 @@ pub fn buildArgv(a: std.mem.Allocator, cat: models.Catalog, m: models.Model) ![]
     const tmpl = if (m.profile.argv.len > 0) m.profile.argv else cat.serve_argv;
     const c = try ctxFor(a, cat, m);
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.append(a, cat.exe);
+    // A model's own exe (models.json "exe" per entry) outranks the catalog's, so engine
+    // branches can serve their checkpoints from the same list.
+    try argv.append(a, if (m.exe.len > 0) m.exe else cat.exe);
     for (tmpl) |tok| {
         if (std.mem.eql(u8, tok, "{extra_args}")) {
             for (m.profile.extra_args) |x| try argv.append(a, x);

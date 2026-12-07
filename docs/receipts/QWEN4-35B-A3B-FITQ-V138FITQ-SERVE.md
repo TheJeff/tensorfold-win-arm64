@@ -60,8 +60,12 @@ decode 42–46 vs 62.7 tok/s, prefill ~55–65 % of receipt. Code decode is unaf
 76.5). Revisit if a future engine/ driver exposes a way to register >20 GB host memory on
 WDDM, or a card-resident table tier.
 
-Other notes: `tfgrammar.dll` not built for this branch yet (structured output / forced tool
-calls → HTTP 400 until `zig build grammar` is run); thinking is on by default (the template's
-default) — requests send `chat_template_kwargs {"enable_thinking": false}` or the server
-takes `--no-thinking`; the pack's `generation_config.json` defaults to temperature 1.0, so
-send `temperature: 0` for greedy.
+Other notes: `tfgrammar.dll` is built for this branch (`scripts/build/build-grammar-fitq.bat`,
+xgrammar v0.2.8, installs into zig-out-v138-fitq/native/lib) — verified with a forced
+tool call (HTTP 200, `tool_choice: required` → `get_weather {"city":"Kyoto"}`); thinking
+is on by default (the template's default) — requests send `chat_template_kwargs
+{"enable_thinking": false}` or the server takes `--no-thinking`; the pack's
+`generation_config.json` defaults to temperature 1.0, so send `temperature: 0` for greedy.
+The GUI lists this model in the middle `gui/models.json` slot (port 8083, per-model `exe`
+pinning zig-out-v138-fitq — a GUI feature added for this: `models.zig`/`serve.zig`/`app.zig`);
+GUI generation-2 plan: `docs/plan-gui-gen2-2026-12-06.md`.

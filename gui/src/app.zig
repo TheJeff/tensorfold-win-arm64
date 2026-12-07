@@ -873,7 +873,7 @@ pub const App = struct {
 
                 if (show_engine) {
                     p.textTracking("ENGINE", .ui_label, theme.pal.text_mute, 38, y, 1);
-                    p.textFit(util.basename(app.cat.exe), .mono, theme.pal.text_dim, 38, y + 12, 280);
+                    p.textFit(util.basename(if (m.exe.len > 0) m.exe else app.cat.exe), .mono, theme.pal.text_dim, 38, y + 12, 280);
                     y += row_h;
                 }
                 if (show_drafter) {
