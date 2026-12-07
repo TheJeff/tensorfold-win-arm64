@@ -257,6 +257,7 @@ pub fn main(init: std.process.Init) !void {
     var wait_s: u32 = 0;
     var skin: []const u8 = "";
     var open_settings = false;
+    var open_menu = false;
     var plan_index: ?usize = null;
     var plan_out: []const u8 = "";
     for (argv, 0..) |arg, i| {
@@ -273,6 +274,9 @@ pub fn main(init: std.process.Init) !void {
             if (i + 1 < argv.len) skin = argv[i + 1];
         } else if (std.mem.eql(u8, arg, "--settings")) {
             open_settings = true;
+        } else if (std.mem.eql(u8, arg, "--menu")) {
+            // open the model selector's dropdown for a --shot capture
+            open_menu = true;
         } else if (std.mem.eql(u8, arg, "--plan")) {
             if (i + 1 < argv.len) plan_index = std.fmt.parseInt(usize, argv[i + 1], 10) catch null;
         } else if (std.mem.eql(u8, arg, "--plan-out")) {
@@ -335,6 +339,7 @@ pub fn main(init: std.process.Init) !void {
         if (theme.indexOf(skin)) |si| app.setTheme(si) else std.debug.print("unknown skin '{s}'\n", .{skin});
     }
     if (open_settings) app.settings_open = true;
+    if (open_menu) app.menu_open = true;
 
     if (load_index) |idx| {
         if (idx < app.cat.models.len) {

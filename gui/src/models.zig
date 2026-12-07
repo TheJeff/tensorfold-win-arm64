@@ -260,8 +260,9 @@ fn scanDir(a: std.mem.Allocator, io: std.Io, root: []const u8, dir_name: []const
         }
     }
     // drafters are named for it; a checkpoint still downloading must not be
-    // mistaken for one just because it has few shards yet
-    const is_drafter = lowerContains(dir_name, "lil") or lowerContains(dir_name, "draft") or lowerContains(dir_name, "corr");
+    // mistaken for one just because it has few shards yet. "dflash" covers the
+    // FITQ DFlash2 drafter packs (Qwen4-35B-A3B-DFlash2-FITQ-*.00bpw).
+    const is_drafter = lowerContains(dir_name, "lil") or lowerContains(dir_name, "draft") or lowerContains(dir_name, "corr") or lowerContains(dir_name, "dflash");
     return .{ .bytes = bytes, .shards = shards, .family = family, .quant = quant, .is_drafter = is_drafter };
 }
 

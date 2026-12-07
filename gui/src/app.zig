@@ -24,6 +24,7 @@ pub const Action = enum {
     load,
     unload,
     select_model,
+    model_menu,
     edit_port,
     edit_parallel,
     edit_context,
@@ -133,6 +134,8 @@ pub const App = struct {
     serve_arena: std.heap.ArenaAllocator,
     demo: bool = false,
     settings_open: bool = false,
+    /// The model selector's dropdown list is open (the rail's compact selector).
+    menu_open: bool = false,
     quit: bool = false,
 
     pub fn init(
@@ -422,35 +425,37 @@ pub const App = struct {
         plan_h: f32,
     };
 
-    /// The rail has one fixed height, so cards and the serve plan share it:
-    /// more checkpoints shrink the cards and squeeze the plan, never overlap.
+    /// The rail shows a compact model selector (dropdown) plus ONE card -- the selected
+    /// model's -- so the checkpoint count no longer squeezes the serve plan: every added
+    /// model is one more row in the popup, not one more card in the rail. The open list's
+    /// geometry is menuRowRect's, shared by paint and hit-test.
     pub fn railGeom(app: *const App) RailGeom {
-        const n: f32 = @floatFromInt(@max(1, app.cat.models.len));
-        const top: f32 = 104;
-        const bottom: f32 = 624;
-        // keep at least 200px for the serve plan, whatever the checkpoint count
-        const plan_min: f32 = 200;
-        const room = (bottom - plan_min) - top;
-        var gap: f32 = 8;
-        var card_h: f32 = 112;
-        if (n * (card_h + gap) > room) {
-            card_h = @max(54, room / n - gap);
-            if (n * (card_h + gap) > room) gap = 4;
-        }
-        const cards_end = top + n * (card_h + gap);
-        const plan_y = cards_end + 2;
+        _ = app;
         return .{
-            .card_h = card_h,
-            .gap = gap,
-            .cards_y = top,
-            .plan_y = plan_y,
-            .plan_h = @max(0, bottom - plan_y),
+            .card_h = 112,
+            .gap = 8,
+            .cards_y = 146,
+            .plan_y = 262,
+            .plan_h = 362,
         };
     }
 
+    /// The selected model's card rect -- the only card in the rail now.
     pub fn cardRect(app: *const App, i: usize) Rect {
+        _ = i;
         const g = railGeom(app);
-        return .{ .x = 24, .y = g.cards_y + @as(f32, @floatFromInt(i)) * (g.card_h + g.gap), .w = 308, .h = g.card_h };
+        return .{ .x = 24, .y = g.cards_y, .w = 308, .h = g.card_h };
+    }
+
+    /// The selector bar that opens and closes the model list.
+    fn menuBarRect() Rect {
+        return .{ .x = 24, .y = 104, .w = 308, .h = 34 };
+    }
+
+    /// Row i of the open model list (only meaningful while menu_open): a popup over the
+    /// card and plan area below the bar, so it never needs rail space of its own.
+    fn menuRowRect(i: usize) Rect {
+        return .{ .x = 24, .y = 142 + @as(f32, @floatFromInt(i)) * 34, .w = 308, .h = 32 };
     }
 
     fn loadRect(app: *const App, i: usize) Rect {
@@ -495,12 +500,28 @@ pub const App = struct {
         const close_r = Rect{ .x = W - 52, .y = 8, .w = 40, .h = 30 };
         if (close_r.has(x, y)) return .{ .action = .close, .index = 0, .rect = close_r };
 
-        for (app.cat.models, 0..) |_, i| {
-            const c = app.cardRect(i);
+        // Model selector. While the list is open it swallows rail clicks -- a miss
+        // returns null and click()'s orelse closes it, the same dismiss pattern the
+        // settings overlay uses -- and hover on a row highlights it.
+        const bar_r = menuBarRect();
+        if (app.menu_open) {
+            for (app.cat.models, 0..) |_, i| {
+                const r = menuRowRect(i);
+                if (r.has(x, y)) return .{ .action = .select_model, .index = i, .rect = r };
+            }
+            if (bar_r.has(x, y)) return .{ .action = .model_menu, .index = 0, .rect = bar_r };
+            return null;
+        }
+        if (bar_r.has(x, y)) return .{ .action = .model_menu, .index = 0, .rect = bar_r };
+
+        // the selected model's card -- the only card in the rail now
+        {
+            const i = app.selected;
             if (app.loadRect(i).has(x, y)) {
                 const serving = if (app.servingIndex()) |si| si == i else false;
                 return .{ .action = if (serving) .unload else .load, .index = i, .rect = app.loadRect(i) };
             }
+            const c = app.cardRect(i);
             if (c.has(x, y)) return .{ .action = .select_model, .index = i, .rect = c };
         }
         const fields = [_]Action{ .edit_port, .edit_parallel, .edit_context, .edit_cache };
@@ -535,6 +556,7 @@ pub const App = struct {
 
         const hit = app.hitTest(x, y) orelse {
             app.editing = null;
+            app.menu_open = false; // a click outside the open list dismisses it
             return;
         };
         switch (hit.action) {
@@ -550,7 +572,9 @@ pub const App = struct {
             .select_model => {
                 app.selected = hit.index;
                 app.editing = null;
+                app.menu_open = false; // a row pick selects and closes the list
             },
+            .model_menu => app.menu_open = !app.menu_open,
             .edit_port, .edit_parallel, .edit_context, .edit_cache => {
                 app.editing = switch (hit.action) {
                     .edit_port => .port,
@@ -786,61 +810,9 @@ pub const App = struct {
         if (app.cat.models.len == 0) {
             p.text("No checkpoints found.", .ui, theme.pal.text_dim, 26, 108);
             p.text("Put a model folder under models/.", .ui_small, theme.pal.text_mute, 26, 130);
-        }
-
-        for (app.cat.models, 0..) |m, i| {
-            const c = app.cardRect(i);
-            const selected = app.selected == i;
-            const serving = if (app.servingIndex()) |si| si == i else false;
-            const loading = serving and app.server != null and app.server.?.state == .loading;
-            const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
-            const border = if (selected) theme.alpha(accent, 200) else theme.pal.line;
-            p.panel(c.x, c.y, c.w, c.h, 10, if (selected) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, border, if (selected) accent else null);
-
-            p.fillCircle(c.x + 16, c.y + 14, 4, accent);
-            if (loading) p.glow(c.x + 16, c.y + 14, 12, 12, theme.pal.amber, 90);
-            p.textFit(m.name, .ui_bold, theme.pal.text, c.x + 28, c.y + 5, c.w - 64);
-            var port_buf: [16]u8 = undefined;
-            const port_text = std.fmt.bufPrint(&port_buf, ":{d}", .{m.profile.port}) catch "";
-            p.textRight(port_text, .mono, theme.pal.text_mute, c.x + c.w - 12, c.y + 5);
-
-            if (c.h >= 92) {
-                var fam_buf: [64]u8 = undefined;
-                const fam = if (m.quant.len > 0)
-                    std.fmt.bufPrint(&fam_buf, "{s} · {s}", .{ m.family, m.quant }) catch m.family
-                else
-                    m.family;
-                p.textFit(fam, .ui_small, theme.pal.text_mute, c.x + 28, c.y + 23, c.w - 40);
-                var size_buf: [32]u8 = undefined;
-                var meta_buf: [128]u8 = undefined;
-                const size = util.fmtBytes(&size_buf, m.bytes);
-                const meta = std.fmt.bufPrint(&meta_buf, "{s} · {d} shards", .{ size, m.shards }) catch size;
-                p.textFit(meta, .ui_small, theme.pal.text_dim, c.x + 14, c.y + 39, c.w - 28);
-            }
-
-            const br = app.loadRect(i);
-            const attached = serving and app.server == null and app.attached_port != null;
-            const hot = (app.hover == .load or app.hover == .unload) and app.hover_index == i;
-            if (serving) {
-                p.panel(br.x, br.y, br.w, br.h, 7, theme.over(theme.pal.red, theme.pal.panel, if (hot) 90 else 60), theme.pal.panel_sunk, theme.alpha(theme.pal.red, 160), null);
-                p.textCentered("UNLOAD", .ui_label, theme.pal.red, br.x + br.w / 2, br.y + br.h / 2 - 5);
-            } else {
-                p.panel(br.x, br.y, br.w, br.h, 7, theme.alpha(theme.pal.violet, if (hot) 255 else 200), theme.alpha(theme.pal.violet_deep, 200), theme.alpha(theme.pal.violet, 255), null);
-                p.textCentered("LOAD", .ui_label, theme.pal.on_accent, br.x + br.w / 2, br.y + br.h / 2 - 5);
-            }
-
-            if (c.h >= 92) {
-                var state_buf: [64]u8 = undefined;
-                const state_line = if (loading)
-                    std.fmt.bufPrint(&state_buf, "loading · {d}s", .{@divTrunc(util.nowMs(app.io) - app.server.?.started_ms, 1000)}) catch ""
-                else if (attached)
-                    std.fmt.bufPrint(&state_buf, "attached · {d} lanes · ctx {d}", .{ m.profile.parallel, m.profile.context }) catch ""
-                else if (serving)
-                    std.fmt.bufPrint(&state_buf, "{d} lanes · ctx {d}", .{ m.profile.parallel, m.profile.context }) catch ""
-                else
-                    std.fmt.bufPrint(&state_buf, "{s}", .{if (m.drafter.len > 0) "drafter paired" else "no drafter"}) catch "";
-                p.textFit(state_line, .ui_small, if (serving or loading) accent else theme.pal.text_mute, br.x + br.w + 8, br.y + 4, c.x + c.w - (br.x + br.w + 16));
-            }
+        } else {
+            app.paintSelectorBar(p);
+            app.paintModelCard(p);
         }
 
         // rescan
@@ -1277,7 +1249,117 @@ pub const App = struct {
             p.resetClip();
         }
 
+        if (app.menu_open) app.paintModelMenu(p);
         if (app.settings_open) app.paintSettings(p);
+    }
+
+    /// The closed model selector: current model, its status dot, port, and a chevron.
+    /// One compact bar replaces the per-model card list the rail used to draw.
+    fn paintSelectorBar(app: *App, p: *gfx.Paint) void {
+        const bar_r = menuBarRect();
+        const m = app.currentModel() orelse return;
+        const hot = app.hover == .model_menu or app.menu_open;
+        p.panel(bar_r.x, bar_r.y, bar_r.w, bar_r.h, 10, if (hot) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (hot) theme.pal.line_hi else theme.pal.line, null);
+        const serving = if (app.servingIndex()) |si| si == app.selected else false;
+        const loading = serving and app.server != null and app.server.?.state == .loading;
+        const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
+        p.fillCircle(bar_r.x + 16, bar_r.y + 15, 4, accent);
+        if (loading) p.glow(bar_r.x + 16, bar_r.y + 15, 12, 12, theme.pal.amber, 90);
+        p.textFit(m.name, .ui_bold, theme.pal.text, bar_r.x + 28, bar_r.y + 9, bar_r.w - 88);
+        var port_buf: [16]u8 = undefined;
+        const port_text = std.fmt.bufPrint(&port_buf, ":{d}", .{m.profile.port}) catch "";
+        p.textRight(port_text, .mono, theme.pal.text_mute, bar_r.x + bar_r.w - 34, bar_r.y + 10);
+        p.text(if (app.menu_open) "▲" else "▼", .ui_small, theme.pal.text_dim, bar_r.x + bar_r.w - 24, bar_r.y + 10);
+    }
+
+    /// The selected model's card: the only card in the rail. Same content the old
+    /// per-model card carried (name, family·quant, size·shards, LOAD/UNLOAD, state).
+    fn paintModelCard(app: *App, p: *gfx.Paint) void {
+        const m = app.currentModel() orelse return;
+        const i = app.selected;
+        const c = app.cardRect(i);
+        const selected = true;
+        const serving = if (app.servingIndex()) |si| si == i else false;
+        const loading = serving and app.server != null and app.server.?.state == .loading;
+        const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
+        const border = if (selected) theme.alpha(accent, 200) else theme.pal.line;
+        p.panel(c.x, c.y, c.w, c.h, 10, if (selected) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, border, if (selected) accent else null);
+
+        p.fillCircle(c.x + 16, c.y + 14, 4, accent);
+        if (loading) p.glow(c.x + 16, c.y + 14, 12, 12, theme.pal.amber, 90);
+        p.textFit(m.name, .ui_bold, theme.pal.text, c.x + 28, c.y + 5, c.w - 64);
+        var port_buf: [16]u8 = undefined;
+        const port_text = std.fmt.bufPrint(&port_buf, ":{d}", .{m.profile.port}) catch "";
+        p.textRight(port_text, .mono, theme.pal.text_mute, c.x + c.w - 12, c.y + 5);
+
+        var fam_buf: [64]u8 = undefined;
+        const fam = if (m.quant.len > 0)
+            std.fmt.bufPrint(&fam_buf, "{s} · {s}", .{ m.family, m.quant }) catch m.family
+        else
+            m.family;
+        p.textFit(fam, .ui_small, theme.pal.text_mute, c.x + 28, c.y + 23, c.w - 40);
+        var size_buf: [32]u8 = undefined;
+        var meta_buf: [128]u8 = undefined;
+        const size = util.fmtBytes(&size_buf, m.bytes);
+        const meta = std.fmt.bufPrint(&meta_buf, "{s} · {d} shards", .{ size, m.shards }) catch size;
+        p.textFit(meta, .ui_small, theme.pal.text_dim, c.x + 14, c.y + 39, c.w - 28);
+
+        const br = app.loadRect(i);
+        const attached = serving and app.server == null and app.attached_port != null;
+        const hot = (app.hover == .load or app.hover == .unload) and app.hover_index == i;
+        if (serving) {
+            p.panel(br.x, br.y, br.w, br.h, 7, theme.over(theme.pal.red, theme.pal.panel, if (hot) 90 else 60), theme.pal.panel_sunk, theme.alpha(theme.pal.red, 160), null);
+            p.textCentered("UNLOAD", .ui_label, theme.pal.red, br.x + br.w / 2, br.y + br.h / 2 - 5);
+        } else {
+            p.panel(br.x, br.y, br.w, br.h, 7, theme.alpha(theme.pal.violet, if (hot) 255 else 200), theme.alpha(theme.pal.violet_deep, 200), theme.alpha(theme.pal.violet, 255), null);
+            p.textCentered("LOAD", .ui_label, theme.pal.on_accent, br.x + br.w / 2, br.y + br.h / 2 - 5);
+        }
+
+        var state_buf: [64]u8 = undefined;
+        const state_line = if (loading)
+            std.fmt.bufPrint(&state_buf, "loading · {d}s", .{@divTrunc(util.nowMs(app.io) - app.server.?.started_ms, 1000)}) catch ""
+        else if (attached)
+            std.fmt.bufPrint(&state_buf, "attached · {d} lanes · ctx {d}", .{ m.profile.parallel, m.profile.context }) catch ""
+        else if (serving)
+            std.fmt.bufPrint(&state_buf, "{d} lanes · ctx {d}", .{ m.profile.parallel, m.profile.context }) catch ""
+        else
+            std.fmt.bufPrint(&state_buf, "{s}", .{if (m.drafter.len > 0) "drafter paired" else "no drafter"}) catch "";
+        p.textFit(state_line, .ui_small, if (serving or loading) accent else theme.pal.text_mute, br.x + br.w + 8, br.y + 4, c.x + c.w - (br.x + br.w + 16));
+    }
+
+    /// The open model list: an opaque popup over the card and plan area. Text queued by
+    /// the panels underneath is flushed first (the scrim rule), or it would draw on top
+    /// of this list. Hit rectangles are menuRowRect's -- the same function, by rule.
+    fn paintModelMenu(app: *App, p: *gfx.Paint) void {
+        p.flushTextNow();
+        // Opaque backdrop over the whole rows region, ending in the gutter between the
+        // plan panel's text rows: without it, the plan's ENDPOINT line pokes out under
+        // the last row half-clipped (the popup's edge falls mid-line).
+        const g = railGeom(app);
+        const n = app.cat.models.len;
+        const cover_bottom = @max(142 + @as(f32, @floatFromInt(n)) * 34 + 4, g.plan_y + 53);
+        p.rect(12, 138, 332, cover_bottom - 138, theme.pal.bg_bot);
+        for (app.cat.models, 0..) |m, i| {
+            const r = menuRowRect(i);
+            const serving = if (app.servingIndex()) |si| si == i else false;
+            const loading = serving and app.server != null and app.server.?.state == .loading;
+            const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
+            const sel = app.selected == i;
+            const hot = app.hover == .select_model and app.hover_index == i;
+            p.panel(r.x, r.y, r.w, r.h, 8, if (sel or hot) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (sel) theme.alpha(accent, 200) else if (hot) theme.pal.line_hi else theme.pal.line, if (sel) accent else null);
+            p.fillCircle(r.x + 16, r.y + 14, 4, accent);
+            p.textFit(m.name, .ui, theme.pal.text, r.x + 28, r.y + 5, r.w - 96);
+            var port_buf: [16]u8 = undefined;
+            const port_text = std.fmt.bufPrint(&port_buf, ":{d}", .{m.profile.port}) catch "";
+            p.textRight(port_text, .mono, theme.pal.text_mute, r.x + r.w - 12, r.y + 5);
+            var eng_buf: [64]u8 = undefined;
+            if (m.exe.len > 0) {
+                const eng = std.fmt.bufPrint(&eng_buf, "{s}", .{util.basename(m.exe)}) catch "";
+                p.textFit(eng, .ui_small, theme.pal.text_dim, r.x + 28, r.y + 19, r.w - 48);
+            } else {
+                p.textFit(m.family, .ui_small, theme.pal.text_dim, r.x + 28, r.y + 19, r.w - 48);
+            }
+        }
     }
 
     fn paintSettings(app: *App, p: *gfx.Paint) void {
