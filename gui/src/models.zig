@@ -28,6 +28,11 @@ pub const Profile = struct {
     cache_gib: u32 = 4,
     /// Launch with --host 0.0.0.0 instead of 127.0.0.1 (LAN/tailnet exposure).
     bind_all: bool = false,
+    /// Empty means "the model's display name". Set it to give the served --name
+    /// (the id /health, /stats and /v1/models report, what clients must quote)
+    /// a shell-friendly form -- e.g. dashes instead of the display name's spaces
+    /// -- without renaming the checkpoint folder.
+    name: []const u8 = "",
     env: []const EnvVar = &.{},
     extra_args: []const []const u8 = &.{},
     /// Empty means "use the catalog template". Set it to give one model its own command.
@@ -301,6 +306,11 @@ fn applyConfig(a: std.mem.Allocator, io: std.Io, root: []const u8, models: []Mod
                     if (objGet(item, "bind_all")) |v| if (v == .bool) {
                         m.profile.bind_all = v.bool;
                     };
+                    if (objGet(item, "name")) |v| if (v == .string) {
+                        // The id this model serves as: overrides the display name in
+                        // the spawned --name so clients see dashes, not spaces.
+                        m.profile.name = v.string;
+                    };
                     if (objGet(item, "drafter")) |v| if (v == .string) {
                         m.drafter = v.string;
                     };
@@ -360,6 +370,9 @@ pub fn save(a: std.mem.Allocator, io: std.Io, cat: Catalog) void {
     for (cat.models, 0..) |m, i| {
         w.print("    {{\n      \"dir\": \"{s}\",\n      \"port\": {d},\n      \"parallel\": {d},\n      \"context\": {d},\n      \"cache_gib\": {d},\n", .{ m.dir, m.profile.port, m.profile.parallel, m.profile.context, m.profile.cache_gib }) catch return;
         if (m.profile.bind_all) w.print("      \"bind_all\": true,\n", .{}) catch return;
+        // Round-trip the served id: without this a Save silently reverts the row to
+        // the display name, and the next load serves the spaced id again.
+        if (m.profile.name.len > 0) w.print("      \"name\": \"{s}\",\n", .{m.profile.name}) catch return;
         // Round-trip the per-model engine pin, or a Save silently strips it and the
         // next launch uses the catalog exe (the same drift class argv guards against).
         if (m.exe.len > 0) w.print("      \"exe\": \"{s}\",\n", .{m.exe}) catch return;

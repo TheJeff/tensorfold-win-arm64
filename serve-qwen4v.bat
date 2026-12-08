@@ -18,6 +18,8 @@ rem Plan: docs/plan-qwen4-vision-2026-12-07.md
 if "%PARALLEL%"=="" set "PARALLEL=4"
 if "%CONTEXT%"=="" set "CONTEXT=131072"
 if "%PORT%"=="" set "PORT=8888"
+rem 127.0.0.1 default; the GUI row sets bind_all, so match it with HOST=0.0.0.0
+if "%HOST%"=="" set "HOST=127.0.0.1"
 
 set "ROOT=C:\Projects\tensorfold-win-arm64"
 set "TENSORFOLD_MEMORY_RESERVE_GIB=4"
@@ -29,6 +31,6 @@ set "TENSORFOLD_LIBWEBP=%ROOT%\tensorfold\zig-out-qwen4v\native\lib\libwebpdecod
   "%ROOT%\models\Qwen4-35B-A3B-NVFP4" ^
   --backend cuda ^
   --vision ^
-  --name qwen4-35b-a3b-nvfp4 --host 127.0.0.1 --port %PORT% ^
+  --name qwen4-35b-a3b-nvfp4 --host %HOST% --port %PORT% ^
   --parallel %PARALLEL% --context %CONTEXT% ^
   --dashboard --metrics-open

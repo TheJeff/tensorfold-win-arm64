@@ -46,7 +46,9 @@ const Ctx = struct {
 fn ctxFor(a: std.mem.Allocator, cat: models.Catalog, m: models.Model) !Ctx {
     return .{
         .dir = m.dir,
-        .name = m.name,
+        // The row's own served id outranks the display name: a model configured with
+        // "name" serves as that (dashes), while the rail still shows the pretty name.
+        .name = if (m.profile.name.len > 0) m.profile.name else m.name,
         .root = cat.root,
         .port = try std.fmt.allocPrint(a, "{d}", .{m.profile.port}),
         .parallel = try std.fmt.allocPrint(a, "{d}", .{m.profile.parallel}),

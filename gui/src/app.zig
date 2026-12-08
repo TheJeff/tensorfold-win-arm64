@@ -215,6 +215,11 @@ pub const App = struct {
     /// match then labels a Qwen4 server as "…-vision".
     pub fn claimedIndex(app: *const App, reported: []const u8) ?usize {
         if (reported.len == 0) return null;
+        // A row with its own served id ("name") is matched by that first: it is
+        // exactly what the endpoint reports for a server the GUI spawned.
+        for (app.cat.models, 0..) |m, i| {
+            if (m.profile.name.len > 0 and std.ascii.eqlIgnoreCase(m.profile.name, reported)) return i;
+        }
         for (app.cat.models, 0..) |m, i| if (std.ascii.eqlIgnoreCase(m.name, reported)) return i;
         for (app.cat.models, 0..) |m, i| if (std.ascii.eqlIgnoreCase(util.basename(m.dir), reported)) return i;
         for (app.cat.models, 0..) |m, i| if (containsNoCase(m.name, reported)) return i;
