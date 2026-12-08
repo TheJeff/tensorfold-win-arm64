@@ -1,0 +1,68 @@
+{
+  "label": "qwen4v-nvfp4-bringup",
+  "prefill": [
+    {
+      "nominal_tokens": 2000,
+      "prompt_tokens": 2104,
+      "ttft_s": 2.77,
+      "prefill_tps": 759.7
+    },
+    {
+      "nominal_tokens": 8000,
+      "prompt_tokens": 8309,
+      "ttft_s": 6.848,
+      "prefill_tps": 1213.4
+    },
+    {
+      "nominal_tokens": 32000,
+      "prompt_tokens": 32971,
+      "ttft_s": 22.584,
+      "prefill_tps": 1459.9
+    }
+  ],
+  "streams": [
+    {
+      "streams": 1,
+      "wall_s": 2.52,
+      "tokens": 125,
+      "aggregate_tps": 49.5,
+      "per_stream_decode_tps": [
+        56.0
+      ],
+      "ttft_s": [
+        0.307
+      ]
+    },
+    {
+      "streams": 8,
+      "wall_s": 8.82,
+      "tokens": 844,
+      "aggregate_tps": 95.7,
+      "per_stream_decode_tps": [
+        25.4,
+        23.6,
+        30.2,
+        22.9,
+        31.7,
+        32.2,
+        38.5,
+        29.2
+      ],
+      "ttft_s": [
+        0.302,
+        0.92,
+        4.355,
+        0.618,
+        5.07,
+        1.227,
+        5.518,
+        4.014
+      ]
+    }
+  ],
+  "reply_hashes": {
+    "streams1": "44d47e34b7254998",
+    "primes": "4fd8b55922fb98be"
+  },
+  "primes_reply": "The first eight primes: 2, 3, 5, 7, 11, 13, 17, 19. The user wants only that, comma separated, nothing else.2, 3, 5, 7, 11, 1"
+}

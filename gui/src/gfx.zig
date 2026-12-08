@@ -313,8 +313,8 @@ pub const Paint = struct {
 
     fn famId(f: theme.Font) u32 {
         return switch (f) {
-            .ui, .display, .display_small, .ui_bold, .ui_small, .ui_label => 0,
-            .mono, .mono_bold => 1,
+            .ui, .display, .display_small, .ui_bold, .ui_small, .ui_label, .section => 0,
+            .mono, .mono_bold, .mono_small => 1,
         };
     }
 
@@ -349,6 +349,63 @@ pub const Paint = struct {
         const tr = theme.fontSpec(f).tracking;
         const tw = p.textWidth(str, f, tr);
         p.text(str, f, c, cx - (tw - @as(f32, @floatFromInt(tr))) / 2, y);
+    }
+
+    /// GDI's cell height (tmHeight) for a font, in logical px. Constant per font --
+    /// it does not depend on the string, so measuring a sample is enough.
+    pub fn textHeight(p: *Paint, f: theme.Font) f32 {
+        const spec = theme.fontSpec(f);
+        const sample = std.unicode.utf8ToUtf16LeAlloc(p.arena.allocator(), "Hg") catch return spec.px * 1.33;
+        const font = p.fontHandle(famId(f), spec.px, spec.bold);
+        const old = w.SelectObject(p.hdc, font);
+        defer _ = w.SelectObject(p.hdc, old);
+        _ = w.SetTextCharacterExtra(p.hdc, 0);
+        var size: w.SIZE = undefined;
+        _ = w.GetTextExtentPoint32W(p.hdc, sample.ptr, @intCast(sample.len), &size);
+        return @as(f32, @floatFromInt(size.cy)) / p.scale;
+    }
+
+    /// Top y that centres one line inside a box. The "y + h/2 - 5" offsets this
+    /// replaces were approximations and sat two to four px low in every control.
+    pub fn textTopIn(p: *Paint, f: theme.Font, box_y: f32, box_h: f32) f32 {
+        return box_y + (box_h - p.textHeight(f)) / 2;
+    }
+
+    /// Top y that puts a capital letter's ink at the box centre. Cell centring keeps
+    /// the descender space a caps-only label never uses, so "TEST PROMPT" and "LOAD"
+    /// still sat ~1 px low even after textTopIn. Measured from the font's own 'H'.
+    pub fn textCapTopIn(p: *Paint, f: theme.Font, box_y: f32, box_h: f32) f32 {
+        const spec = theme.fontSpec(f);
+        const font = p.fontHandle(famId(f), spec.px, spec.bold);
+        const old = w.SelectObject(p.hdc, font);
+        defer _ = w.SelectObject(p.hdc, old);
+
+        var tm: w.TEXTMETRICW = undefined;
+        if (w.GetTextMetricsW(p.hdc, &tm) == 0) return p.textTopIn(f, box_y, box_h);
+        var mat: w.MAT2 = std.mem.zeroes(w.MAT2);
+        mat.eM11.value = 1; // identity transform
+        mat.eM22.value = 1;
+        var gm: w.GLYPHMETRICS = std.mem.zeroes(w.GLYPHMETRICS);
+        if (w.GetGlyphOutlineW(p.hdc, 'H', w.GGO_METRICS, &gm, 0, null, &mat) == 0)
+            return p.textTopIn(f, box_y, box_h);
+
+        const ascent: f32 = @floatFromInt(tm.tmAscent);
+        const cell: f32 = @floatFromInt(tm.tmHeight);
+        const gy: f32 = @floatFromInt(gm.gmptGlyphOrigin.y);
+        const ink_h: f32 = @floatFromInt(gm.gmBlackBoxY);
+        // gmptGlyphOrigin.y runs from the baseline; take whichever sign keeps the
+        // ink inside the cell rather than trusting one convention.
+        var ink_top = ascent - gy;
+        if (ink_top < 0 or ink_top + ink_h > cell) ink_top = ascent + gy;
+        if (ink_top < 0 or ink_top + ink_h > cell) return p.textTopIn(f, box_y, box_h);
+
+        const cell_top = (box_y + box_h / 2) * p.scale - ink_top - ink_h / 2;
+        return cell_top / p.scale;
+    }
+
+    /// A label centred in a control's rect, on both axes.
+    pub fn textIn(p: *Paint, str: []const u8, f: theme.Font, c: Color, x: f32, y: f32, ww: f32, hh: f32) void {
+        p.textCentered(str, f, c, x + ww / 2, p.textCapTopIn(f, y, hh));
     }
 
     /// Draws `str` inside `max_w`, cutting it with an ellipsis when it does not fit.

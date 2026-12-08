@@ -74,7 +74,7 @@ pub const ultraviolet = Palette{
     .line_hi = rgb(0x45, 0x2C, 0x63),
     .text = rgb(0xEE, 0xE8, 0xF9),
     .text_dim = rgb(0xA9, 0x9B, 0xC4),
-    .text_mute = rgb(0x76, 0x69, 0x93),
+    .text_mute = rgb(0x86, 0x7B, 0xA0),
     .violet = rgb(0xB5, 0x7C, 0xFF),
     .violet_deep = rgb(0x8B, 0x5C, 0xF6),
     .magenta = rgb(0xFF, 0x4F, 0xD8),
@@ -126,7 +126,7 @@ pub const amber = Palette{
     .line_hi = rgb(0x55, 0x40, 0x20),
     .text = rgb(0xF0, 0xD9, 0xA8),
     .text_dim = rgb(0xC2, 0xA6, 0x74),
-    .text_mute = rgb(0x8C, 0x75, 0x4E),
+    .text_mute = rgb(0x94, 0x7F, 0x5A),
     .violet = rgb(0xFF, 0xB0, 0x00),
     .violet_deep = rgb(0xC2, 0x7C, 0x00),
     .magenta = rgb(0xFF, 0xD2, 0x4A),
@@ -152,7 +152,7 @@ pub const ice = Palette{
     .line_hi = rgb(0x33, 0x4A, 0x63),
     .text = rgb(0xE8, 0xF2, 0xFF),
     .text_dim = rgb(0xA3, 0xBC, 0xD4),
-    .text_mute = rgb(0x6C, 0x82, 0x9B),
+    .text_mute = rgb(0x72, 0x87, 0x9F),
     .violet = rgb(0x7F, 0xD4, 0xFF),
     .violet_deep = rgb(0x4E, 0xA6, 0xD8),
     .magenta = rgb(0xFF, 0x6F, 0xB5),
@@ -198,7 +198,15 @@ pub fn accentFor(v: f64) Color {
     return pal.red;
 }
 
-pub const Font = enum { ui, display, display_small, mono, mono_bold, ui_bold, ui_small, ui_label };
+/// Load colour: neutral until it is actually a problem. A utilisation number that
+/// is always a different hue from its neighbour encodes nothing.
+pub fn utilColor(pct: u32) Color {
+    if (pct >= 95) return pal.red;
+    if (pct >= 85) return pal.amber;
+    return pal.text;
+}
+
+pub const Font = enum { ui, display, display_small, mono, mono_bold, mono_small, ui_bold, ui_small, ui_label, section };
 
 pub fn fontSpec(f: Font) struct { fam: []const u8, px: f32, bold: bool, tracking: i32 } {
     return switch (f) {
@@ -207,8 +215,13 @@ pub fn fontSpec(f: Font) struct { fam: []const u8, px: f32, bold: bool, tracking
         .display_small => .{ .fam = ui_family, .px = 20, .bold = true, .tracking = 0 },
         .mono => .{ .fam = mono_family, .px = 13, .bold = false, .tracking = 0 },
         .mono_bold => .{ .fam = mono_family, .px = 13, .bold = true, .tracking = 0 },
+        .mono_small => .{ .fam = mono_family, .px = 11, .bold = false, .tracking = 0 },
         .ui_bold => .{ .fam = ui_family, .px = 13, .bold = true, .tracking = 0 },
         .ui_small => .{ .fam = ui_family, .px = 11, .bold = false, .tracking = 0 },
         .ui_label => .{ .fam = ui_family, .px = 10, .bold = false, .tracking = 1 },
+        // panel titles: same small caps as a field label, one step heavier and
+        // one contrast step brighter, so a section reads as a section and not as
+        // another field label.
+        .section => .{ .fam = ui_family, .px = 11, .bold = true, .tracking = 1 },
     };
 }

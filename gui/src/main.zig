@@ -232,7 +232,8 @@ fn fillDemo(app: *app_mod.App) void {
     }
     app.anim_decode = 88.7;
     app.anim_prefill = 2463;
-    app.setStatus("serving", theme.pal.green);
+    // No setStatus here: the header chip and the log both say this frame is sample
+    // data, and a green "serving" would contradict them.
 }
 
 const WarmCtx = struct {
@@ -258,6 +259,7 @@ pub fn main(init: std.process.Init) !void {
     var skin: []const u8 = "";
     var open_settings = false;
     var open_menu = false;
+    var no_warm = false;
     var select_index: ?usize = null;
     var plan_index: ?usize = null;
     var plan_out: []const u8 = "";
@@ -278,6 +280,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--menu")) {
             // open the model selector's dropdown for a --shot capture
             open_menu = true;
+        } else if (std.mem.eql(u8, arg, "--no-warm")) {
+            // capture against a live server you are using: poll, do not generate
+            no_warm = true;
         } else if (std.mem.eql(u8, arg, "--select")) {
             if (i + 1 < argv.len) select_index = std.fmt.parseInt(usize, argv[i + 1], 10) catch null;
         } else if (std.mem.eql(u8, arg, "--plan")) {
@@ -373,6 +378,7 @@ pub fn main(init: std.process.Init) !void {
                 app.tick();
                 const target: ?u16 = if (app.server) |s| (if (s.state == .serving) s.port else null) else app.attached_port;
                 if (target) |port| {
+                    if (no_warm) break;
                     if (!warmed) {
                         warmed = true;
                         warm_start = elapsed;
