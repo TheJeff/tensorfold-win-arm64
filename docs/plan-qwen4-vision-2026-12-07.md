@@ -156,5 +156,7 @@ untouched; removing the new row + prefix restores today's state exactly.
 - [x] P3 serve script + GUI row + --plan proof (GUI restarted, row visible)
 - [x] P4 bench receipt (docs/receipts/QWEN4-35B-A3B-VISION-PR6590-SERVE.md)
 - [x] P5 land (commit, push engine first, PR)
-- [ ] P6 soak: retire the qwen3.8-vision row after user A/B; grammar DLL into
-      zig-out-qwen4v if tool calling is needed on this model; video follow-up
+- [x] P6 model swap: the spliced qwen3.8-vision model DELETED at the user's call
+      (2026-12-07; `scripts/splice-vision-tower.py` can rebuild that route); FITQ row stays
+- [ ] P7 follow-ups: grammar DLL into zig-out-qwen4v if tool calling is needed on this
+      model; video follow-up

@@ -5,8 +5,9 @@ rem shards ~47.2 GB, vision processor configs in the pack) on this N1X.
 rem Engine: zig-out-qwen4v = upstream PR stack b566fbeb4 (#6422 flashnext CUDA
 rem second shape set + #6544 MTP drafter + #6590 vision) + Windows fixes
 rem (branch win-arm64/pr6590-qwen4v, build scripts\build\build-qwen4v.bat).
-rem Replaces the spliced-tower qwen3.8 vision serving (models.json row
-rem Qwen3.8-Flash-Next-FP4-Local-vision) - that row stays for rollback.
+rem The vision-capable serving since 2026-12-07 (the spliced-tower qwen3.8
+rem vision model was deleted then; splice-vision-tower.py remains for the
+rem plain FP4-Local pack if that route is ever needed again).
 rem Receipted upstream on GB10: 68.9 tok/s decode with the pack's MTP head
 rem (31.1 without), 128-token image replies 1.6-3.9 s, text replies identical
 rem with --vision on/off. MTP drafts on by default (request "draft": false to
@@ -16,7 +17,7 @@ rem Plan: docs/plan-qwen4-vision-2026-12-07.md
 
 if "%PARALLEL%"=="" set "PARALLEL=4"
 if "%CONTEXT%"=="" set "CONTEXT=131072"
-if "%PORT%"=="" set "PORT=8085"
+if "%PORT%"=="" set "PORT=8888"
 
 set "ROOT=C:\Projects\tensorfold-win-arm64"
 set "TENSORFOLD_MEMORY_RESERVE_GIB=4"

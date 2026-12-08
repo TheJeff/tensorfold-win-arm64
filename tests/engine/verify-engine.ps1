@@ -56,8 +56,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $Exe = 'C:\Projects\tensorfold-win-arm64\tensorfold\zig-out-v126\native\bin\tensorfold-native.exe',
-    [string] $Model = 'C:\Projects\tensorfold-win-arm64\models\Qwen3.8-Flash-Next-FP4-Local-vision',
+    [string] $Exe = 'C:\Projects\tensorfold-win-arm64\tensorfold\zig-out-qwen4v\native\bin\tensorfold-native.exe',
+    [string] $Model = 'C:\Projects\tensorfold-win-arm64\models\Qwen4-35B-A3B-NVFP4',
     [string] $Name = 'verify-engine',
     [int]    $Port = 8099,
     [ValidateSet('Probes', 'Decode', 'Serve', 'Vision', 'All')] [string] $Tier = 'Probes',

@@ -93,6 +93,6 @@ Raw: `bench/results/qwen4v-bringup.json`.
 
 ## Rollback
 
-Delete the models.json row and/or `zig-out-qwen4v`; FITQ (zig-out-v138-fitq)
-and the qwen3.8 spliced-vision row (zig-out-v127) are untouched. Plan:
-`docs/plan-qwen4-vision-2026-12-07.md`.
+FITQ (zig-out-v138-fitq) stays hot. The spliced qwen3.8-vision model was deleted at the
+user's call on 2026-12-07 (`scripts/splice-vision-tower.py` rebuilds that route in ~15 min
+if ever needed). Plan: `docs/plan-qwen4-vision-2026-12-07.md`.

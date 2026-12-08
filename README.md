@@ -242,17 +242,21 @@ the publishers' licenses and keep original metadata and shards):
 - `models/Nemotron-3.5-Bolt-74B-A9B-24GB/` — `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`
 - `models/Nemotron-3.5-Bolt-LiLiCorr/` — the matching Bolt drafter (optional)
 - `models/Qwen3.8-Flash-Next-FP4-Local/` — `nvidia/Qwen3.8-Flash-Next-FP4-Local`
+- `models/Qwen4-35B-A3B-NVFP4/` — `RadixArk/Qwen4-35B-A3B-NVFP4@7d83fac3` (vision tower + MTP
+  in the pack; copy `tokenizer-compat/` to `tokenizer/` and `tokenizer-compat/chat_template.jinja`
+  to the pack root, per the engine's tokenizer search order)
 
-**Images:** the FP4 export quantised its vision tower. On **1.2.7 + mia 0001** the loader decodes
-MXFP8/NVFP4 towers to bf16 at load, so `--vision` on the stock checkpoint just works (77.65 GiB,
-55.9 s measured). On older builds the splice grafts the bf16 tower from
-`nvidia/Qwen3.8-Flash-Next-NVFP4-QAD` (whose own export left the tower alone) without touching the
-original: everything else is hardlinked, the rewritten shard's non-visual bytes are identical by
-construction, and a 15-check verifier ends in `SPLICE OK`.
+**Images:** the vision-capable serving is now **Qwen4-35B-A3B NVFP4 with its native vision
+tower** (`serve-qwen4v.bat`, engine `zig-out-qwen4v` — upstream PR stack #6422/#6544/#6590;
+receipt `docs/receipts/QWEN4-35B-A3B-VISION-PR6590-SERVE.md`). The spliced-tower qwen3.8 route
+below remains the recipe for that family's FP4 pack (`scripts/splice-vision-tower.py` grafts the
+bf16 tower from `nvidia/Qwen3.8-Flash-Next-NVFP4-QAD` without touching the original: everything
+else is hardlinked, the rewritten shard's non-visual bytes are identical by construction, and a
+15-check verifier ends in `SPLICE OK`).
 
 ```bat
 python scripts\splice-vision-tower.py
-rem -> models\Qwen3.8-Flash-Next-FP4-Local-vision, serve it with --vision
+rem -> models\Qwen3.8-Flash-Next-FP4-Local-vision, serve it with --vision (qwen3.8 route)
 ```
 
 `--vision-image-tokens` caps at **16,384** per request on 1.2.7 + mia 0002 (each image still keeps
