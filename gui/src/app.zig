@@ -78,6 +78,34 @@ pub const History = struct {
     }
 };
 
+/// A paired checkpoint is only a candidate. Follow the actual command, then
+/// the environment that serve.spawn builds (profile overrides inherited).
+fn launchDrafter(a: std.mem.Allocator, cat: models.Catalog, m: models.Model, inherited: []const u8) ![]const u8 {
+    const argv = try serve.buildArgv(a, cat, m);
+    for (argv[1..], 1..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--drafter") and i + 1 < argv.len) return argv[i + 1];
+    }
+    var path = inherited;
+    for (m.profile.env) |e| {
+        if (std.ascii.eqlIgnoreCase(e.key, "BOLT_DRAFT")) path = e.value;
+    }
+    return path;
+}
+
+test "serve plan follows expanded arguments and environment, ignoring an unused pairing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat: models.Catalog = .{ .exe = "engine", .root = "root", .models = &.{}, .warnings = &.{} };
+    var m: models.Model = .{ .dir = "dir", .name = "model", .family = "", .quant = "", .drafter = "unused" };
+    try std.testing.expectEqualStrings("", try launchDrafter(a, cat, m, ""));
+    try std.testing.expectEqualStrings("parent", try launchDrafter(a, cat, m, "parent"));
+    m.profile.env = &.{.{ .key = "BOLT_DRAFT", .value = "env" }};
+    try std.testing.expectEqualStrings("env", try launchDrafter(a, cat, m, "parent"));
+    m.profile.extra_args = &.{ "--drafter", "explicit" };
+    try std.testing.expectEqualStrings("explicit", try launchDrafter(a, cat, m, "parent"));
+}
+
 pub const App = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -92,11 +120,13 @@ pub const App = struct {
     attached_port: ?u16 = null,
     attached_since_ms: i64 = 0,
     attach_failures: u32 = 0,
+    poller: ?*stats.Poller = null,
+    snap_strings: stats.Strings = .{},
     snap: stats.Snapshot = .{},
     snap_ok: bool = false,
-    last_poll_ms: i64 = 0,
+    last_result_ms: i64 = 0,
+    last_stall_count_ms: ?i64 = null,
     last_sample_ms: i64 = 0,
-    client: std.http.Client,
     parent_env: *const std.process.Environ.Map,
     log_buf: [16 << 10]u8 = undefined,
     log_len: usize = 0,
@@ -135,7 +165,6 @@ pub const App = struct {
 
     hits: std.ArrayList(Hit) = .empty,
     frame: std.heap.ArenaAllocator,
-    snap_arena: std.heap.ArenaAllocator,
     cat_arena: *std.heap.ArenaAllocator,
     serve_arena: std.heap.ArenaAllocator,
     demo: bool = false,
@@ -157,24 +186,20 @@ pub const App = struct {
             .gpa = gpa,
             .io = io,
             .cat = undefined,
-            .client = .{ .allocator = gpa, .io = io },
             .parent_env = parent_env,
             .frame = std.heap.ArenaAllocator.init(gpa),
-            .snap_arena = std.heap.ArenaAllocator.init(gpa),
             .cat_arena = arena,
             .serve_arena = std.heap.ArenaAllocator.init(gpa),
         };
         app.cat = models.load(io, arena.allocator(), root, exe, parent_env);
         settings.load(io, root, arena.allocator());
-        app.nvml = gpu.Nvml.open();
-        app.gpu_info = app.nvml.sample();
         app.host = hostmem.sample();
         return app;
     }
 
     pub fn deinit(app: *App) void {
         if (app.server) |*s| serve.stop(app.io, s);
-        app.client.deinit();
+        app.endPolling();
         app.hits.deinit(app.gpa);
         app.frame.deinit();
         app.nvml.close();
@@ -246,20 +271,50 @@ pub const App = struct {
         return null;
     }
 
+    fn endPolling(app: *App) void {
+        if (app.poller) |worker| worker.stop();
+        app.poller = null;
+        app.last_stall_count_ms = null;
+        app.snap = .{};
+        app.snap_ok = false;
+    }
+
     /// Monitor a server this app did not start (serve-bolt.bat, another port).
     pub fn attach(app: *App, port: u16) bool {
         if (app.server != null) app.stopServer();
+        app.endPolling();
+        return app.tryAttach(port, false);
+    }
+
+    fn tryAttach(app: *App, port: u16, automatic: bool) bool {
+        const worker = stats.Poller.start(port) catch {
+            app.setStatus("could not start server monitor", theme.pal.red);
+            return false;
+        };
+        const first = worker.take(&app.snap_strings, 600);
+        // A pending poll may already have passed /health and be waiting for
+        // counters. Keep that worker when the listener is a known engine.
+        if (automatic and !(if (first) |reply| reply.ok else tcp.isTensorfoldServer(port))) {
+            worker.stop();
+            return false;
+        }
+        app.poller = worker;
         app.attached_port = port;
         app.attach_failures = 0;
         app.attached_since_ms = util.nowMs(app.io);
+        app.last_result_ms = app.attached_since_ms;
         for (app.cat.models, 0..) |m, i| if (m.profile.port == port) {
             app.selected = i;
         };
         app.refreshEngineVersion();
         app.history.clear();
-        app.snap = .{};
-        app.snap_ok = false;
-        if (stats.poll(&app.client, app.snap_arena.allocator(), port, &app.snap)) {
+        app.snap = first orelse .{};
+        app.snap_ok = app.snap.ok;
+        if (first == null) {
+            app.setStatus("attached · waiting for first reply", theme.pal.amber);
+            return true;
+        }
+        if (app.snap_ok) {
             // Ask the endpoint what it is serving and bind the selection to that,
             // instead of to whichever entry happens to declare the port first.
             if (app.claimedIndex(app.snap.model)) |i| {
@@ -279,11 +334,11 @@ pub const App = struct {
 
     /// Attach to whichever configured port already answers /health.
     pub fn autoAttach(app: *App) void {
-        for (app.cat.models) |m| {
-            if (stats.poll(&app.client, app.snap_arena.allocator(), m.profile.port, &app.snap)) {
-                _ = app.attach(m.profile.port);
-                return;
+        ports: for (app.cat.models, 0..) |m, i| {
+            for (app.cat.models[0..i]) |prev| {
+                if (prev.profile.port == m.profile.port) continue :ports;
             }
+            if (app.tryAttach(m.profile.port, true)) return;
         }
     }
 
@@ -301,10 +356,18 @@ pub const App = struct {
             app.stopServer();
         }
         app.attached_port = null;
+        app.endPolling();
         // a server already listening on this port would load the model and then
         // die on bind; catch that before spending 30 s on the load
-        var probe: stats.Snapshot = .{};
-        if (stats.poll(&app.client, app.snap_arena.allocator(), m.profile.port, &probe)) {
+        const worker = stats.Poller.start(m.profile.port) catch {
+            app.setStatus("could not start server monitor", theme.pal.red);
+            return;
+        };
+        const probe = worker.take(&app.snap_strings, 600) orelse stats.Snapshot{};
+        // A slow listener is still occupying the port. A refused loopback
+        // connection on Windows can also take longer than our UI budget.
+        if (probe.ok or tcp.pidOnPort(m.profile.port) != null) {
+            worker.stop();
             // Two entries may legitimately share a port (they are mutually exclusive
             // loads), so say which model already owns it instead of just "busy".
             var buf: [160]u8 = undefined;
@@ -317,32 +380,29 @@ pub const App = struct {
         }
         _ = app.serve_arena.reset(.retain_capacity);
         const server = serve.spawn(app.io, app.serve_arena.allocator(), app.cat, app.selected, app.parent_env) catch |err| {
+            worker.stop();
             var buf: [96]u8 = undefined;
             const msg = std.fmt.bufPrint(&buf, "spawn failed: {s}", .{@errorName(err)}) catch "spawn failed";
             app.setStatus(msg, theme.pal.red);
             return;
         };
+        app.poller = worker;
         app.server = server;
+        app.last_result_ms = server.started_ms;
         app.log_path = server.log_path;
         app.history.clear();
-        app.snap = .{};
-        app.snap_ok = false;
-        app.last_poll_ms = 0;
         app.setStatus("loading checkpoint — watch the log below", theme.pal.amber);
     }
 
     pub fn stopServer(app: *App) void {
+        app.endPolling();
         if (app.attached_port) |port| {
             app.attached_port = null;
-            app.snap = .{};
-            app.snap_ok = false;
             // the server was not our child, so find it by the port it listens on
             // and only terminate it when the image really is tensorfold-native
-            if (tcp.isTensorfoldServer(port)) {
-                if (tcp.stopServer(port)) {
-                    app.setStatus("stopped the external server", theme.pal.text_mute);
-                    return;
-                }
+            if (tcp.stopTensorfoldServer(port)) {
+                app.setStatus("stopped the external server", theme.pal.text_mute);
+                return;
             }
             app.setStatus("detached — that server keeps running", theme.pal.amber);
             return;
@@ -352,19 +412,7 @@ pub const App = struct {
             app.setStatus("unloaded", theme.pal.text_mute);
         }
         app.server = null;
-        app.snap = .{};
-        app.snap_ok = false;
     }
-
-    const ProbeCtx = struct {
-        client: *std.http.Client,
-        port: u16,
-        model: []const u8,
-
-        fn run(c: *ProbeCtx) void {
-            _ = stats.warmup(c.client, c.port, c.model, 96);
-        }
-    };
 
     /// Fires one short completion so the counters and chart show activity.
     pub fn sendProbe(app: *App) void {
@@ -373,9 +421,10 @@ pub const App = struct {
             return;
         };
         const model_name: []const u8 = if (app.snap.model.len > 0) app.snap.model else if (app.servingIndex()) |i| app.cat.models[i].name else "";
-        const ctx = app.cat_arena.allocator().create(ProbeCtx) catch return;
-        ctx.* = .{ .client = &app.client, .port = port, .model = model_name };
-        _ = std.Thread.spawn(.{}, ProbeCtx.run, .{ctx}) catch {};
+        stats.startWarmup(port, model_name, 96) catch {
+            app.setStatus("could not start test prompt", theme.pal.amber);
+            return;
+        };
         app.setStatus("test prompt sent — watch the counters", theme.pal.violet);
     }
 
@@ -390,11 +439,48 @@ pub const App = struct {
         app.setStatus("model folder rescanned", theme.pal.text_mute);
     }
 
-    /// One-second housekeeping: process liveness, HTTP polling, log tail.
+    fn missedAttachment(app: *App) void {
+        app.attach_failures += 1;
+        if (app.attach_failures > 5) {
+            app.attached_port = null;
+            app.endPolling();
+            app.history.clear();
+            app.setStatus("external server went away — detached", theme.pal.text_mute);
+        }
+    }
+
+    /// A blocked fetch never publishes a failed result. Keep the child alive
+    /// for recovery, but give a stalled attachment the usual detach policy.
+    fn checkStall(app: *App, now: i64) void {
+        const silence = now - app.last_result_ms;
+        if (silence <= 5000) return;
+        app.snap_ok = false;
+        var buf: [64]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "no reply for {d} s", .{@divTrunc(silence, 1000)}) catch "no reply";
+        app.setStatus(msg, theme.pal.amber);
+        if (app.attached_port != null) {
+            // --shot ticks four times a second. Charge at most one missed
+            // poll per second, independent of how often the UI drains it.
+            if (app.last_stall_count_ms) |last| {
+                if (now - last < 1000) return;
+            }
+            app.last_stall_count_ms = now;
+            app.missedAttachment();
+        }
+    }
+
+    /// One-second housekeeping: process liveness, completed polls, log tail.
     pub fn tick(app: *App) void {
         _ = app.frame.reset(.retain_capacity);
-        _ = app.snap_arena.reset(.retain_capacity);
         const now = util.nowMs(app.io);
+        const result = if (app.poller) |worker| worker.take(&app.snap_strings, 0) else null;
+        if (result) |snap| {
+            app.snap = snap;
+            app.last_result_ms = now;
+            app.last_stall_count_ms = null;
+        } else if (app.attached_port != null or (app.server != null and app.server.?.state == .serving)) {
+            app.checkStall(now);
+        }
         if (app.server) |*s| {
             if (serve.exited(s)) {
                 if (s.state == .loading) {
@@ -404,35 +490,27 @@ pub const App = struct {
                     app.setStatus("server exited", theme.pal.text_mute);
                     s.state = .stopped;
                 }
+                if (s.child.id != null) _ = s.child.wait(app.io) catch {};
                 app.server = null;
-                app.snap = .{};
-                app.snap_ok = false;
+                app.endPolling();
             } else {
                 const elapsed: i64 = @divTrunc(now - s.started_ms, 1000);
                 if (s.state == .loading) {
-                    if (stats.poll(&app.client, app.snap_arena.allocator(), s.port, &app.snap)) {
-                        if (app.snap.healthy) {
-                            s.state = .serving;
-                            app.setStatus("serving", theme.pal.green);
-                            app.history.clear();
-                        }
-                    } else if (elapsed > 300) {
-                        s.state = .failed;
-                        app.setStatus("no answer from the server after 5 min", theme.pal.red);
+                    if (result != null and app.snap.healthy) {
+                        s.state = .serving;
+                        app.history.clear();
+                    }
+                    // Large checkpoints can take longer than five minutes. Only
+                    // process exit ends a load before /health says it is ready.
+                    if (s.state == .loading and elapsed >= 300) {
+                        var buf: [96]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&buf, "still loading ({d} s) — see log", .{elapsed}) catch "still loading — see log";
+                        app.setStatus(msg, theme.pal.amber);
                     }
                 }
-                if (s.state == .serving) {
-                    if (stats.poll(&app.client, app.snap_arena.allocator(), s.port, &app.snap)) {
+                if (s.state == .serving and result != null) {
+                    if (app.snap.ok) {
                         app.snap_ok = true;
-                        if (now - app.last_sample_ms >= 900) {
-                            app.history.push(.{
-                                .t_ms = now,
-                                .decode = app.snap.decode_tps,
-                                .prefill = app.snap.prefill_tps,
-                                .mem = app.snap.mem_active,
-                            });
-                            app.last_sample_ms = now;
-                        }
                         app.setStatus("serving", theme.pal.green);
                     } else {
                         app.snap_ok = false;
@@ -443,13 +521,10 @@ pub const App = struct {
                 @memcpy(app.log_buf[0..tail.len], tail);
                 app.log_len = tail.len;
             }
-        } else if (app.attached_port) |port| {
-            if (stats.poll(&app.client, app.snap_arena.allocator(), port, &app.snap)) {
+        } else if (app.attached_port != null and result != null) {
+            if (app.snap.ok) {
+                app.attach_failures = 0;
                 app.snap_ok = true;
-                if (now - app.last_sample_ms >= 900) {
-                    app.history.push(.{ .t_ms = now, .decode = app.snap.decode_tps, .prefill = app.snap.prefill_tps, .mem = app.snap.mem_active });
-                    app.last_sample_ms = now;
-                }
                 // Name what the endpoint says it is serving: "monitoring external
                 // server" ran every tick and overwrote the attach message, so the
                 // header never said which model was actually answering.
@@ -461,20 +536,20 @@ pub const App = struct {
                 app.setStatus(st, theme.pal.cyan);
             } else {
                 app.snap_ok = false;
-                app.attach_failures += 1;
-                if (app.attach_failures > 5) {
-                    app.attached_port = null;
-                    app.history.clear();
-                    app.setStatus("external server went away — detached", theme.pal.text_mute);
-                } else {
-                    app.setStatus("external server not answering", theme.pal.amber);
-                }
+                app.setStatus("external server not answering", theme.pal.amber);
+                app.missedAttachment();
             }
             app.log_len = 0;
-        } else {
-            // keep the last status/log visible after a server stops
         }
-        app.last_poll_ms = now;
+        if (result != null and app.snap_ok and now - app.last_sample_ms >= 900) {
+            app.history.push(.{
+                .t_ms = now,
+                .decode = app.snap.decode_tps,
+                .prefill = app.snap.prefill_tps,
+                .mem = app.snap.mem_active,
+            });
+            app.last_sample_ms = now;
+        }
         if (now - app.last_gpu_ms >= 2000) {
             app.gpu_info = app.nvml.sample();
             app.host = hostmem.sample();
@@ -490,6 +565,7 @@ pub const App = struct {
 
     /// True while the drawn values are still easing toward the sampled ones.
     pub fn animating(app: *const App) bool {
+        if (!app.snap_ok and !app.demo) return false;
         if (@abs(app.anim_decode - app.snap.decode_tps) > 0.3) return true;
         if (@abs(app.anim_prefill - app.snap.prefill_tps) > 1.0) return true;
         if (app.snap.fill_prompt != null) return true;
@@ -860,13 +936,13 @@ pub const App = struct {
         // live server.
         const state_text = if (app.attached_port != null) "ATTACHED" else if (app.server) |s| switch (s.state) {
             .loading => "LOADING",
-            .serving => "SERVING",
+            .serving => if (app.snap_ok) "SERVING" else "NO REPLY",
             .failed => "FAILED",
             else => "IDLE",
         } else "IDLE";
-        const state_color = if (app.attached_port != null) theme.pal.cyan else if (app.server) |s| switch (s.state) {
+        const state_color = if (app.attached_port != null) (if (app.snap_ok) theme.pal.cyan else theme.pal.amber) else if (app.server) |s| switch (s.state) {
             .loading => theme.pal.amber,
-            .serving => theme.pal.green,
+            .serving => if (app.snap_ok) theme.pal.green else theme.pal.amber,
             .failed => theme.pal.red,
             else => theme.pal.text_mute,
         } else theme.pal.text_mute;
@@ -893,7 +969,7 @@ pub const App = struct {
         var left_x: f32 = 46 + wordmark_w + 18 + p.textWidth("CONTROL · N1X", .ui_label, 2) + 18;
         {
             const built = app.engine_version;
-            const running = if (app.snap.healthy and app.snap.version.len > 0) app.snap.version else "";
+            const running = if ((app.demo or app.snap_ok) and app.snap.healthy and app.snap.version.len > 0) app.snap.version else "";
             const mismatch = running.len > 0 and built.len > 0 and !std.mem.eql(u8, running, built);
             var vbuf: [96]u8 = undefined;
             const vtext: []const u8 = if (mismatch)
@@ -995,9 +1071,9 @@ pub const App = struct {
                 }
                 if (show_drafter) {
                     p.textTracking("DRAFTER", .ui_label, theme.pal.text_mute, 38, y, 1);
-                    var dr_buf: [128]u8 = undefined;
-                    const dr = if (m.drafter.len > 0) std.fmt.bufPrint(&dr_buf, "{s}", .{util.basename(m.drafter)}) catch "—" else "none (no speculation)";
-                    p.textFit(dr, .mono, if (m.drafter.len > 0) theme.pal.text_dim else theme.pal.text_mute, 38, y + 12, 280);
+                    const dr = launchDrafter(app.frame.allocator(), app.cat, m.*, app.parent_env.get("BOLT_DRAFT") orelse "") catch "—";
+                    const label_text = if (dr.len > 0) std.fs.path.basename(dr) else "MTP head / none";
+                    p.textFit(label_text, .mono, if (dr.len > 0) theme.pal.text_dim else theme.pal.text_mute, 38, y + 12, 280);
                     y += row_h;
                 }
                 if (show_flags) {
@@ -1175,8 +1251,8 @@ pub const App = struct {
         // idle draws nothing: the state already appears once, in the log's empty state
 
         // ---- telemetry -----------------------------------------------------
-        const snap = app.snap;
         const live = app.demo or (app.snap_ok and (app.server != null or app.attached_port != null));
+        const snap = if (live) app.snap else stats.Snapshot{};
 
         // gauge
         p.panel(356, 62, 430, 332, 14, theme.pal.panel_hi, theme.pal.panel_sunk, theme.pal.line, if (live) theme.pal.violet else null);
@@ -1191,7 +1267,7 @@ pub const App = struct {
         p.glow(gx, gy, 130, 130, if (live) theme.pal.violet else theme.pal.line_hi, if (live) 26 else 12);
         p.arc(gx, gy, gr, 16, 135, 270, theme.alpha(theme.pal.mark_core, 14));
         const frac: f32 = @floatCast(std.math.clamp(app.anim_decode / max_rate, 0.0, 1.0));
-        if (frac > 0.002) {
+        if (live and frac > 0.002) {
             p.arcGradient(gx, gy, gr, 16, 135, 270 * frac, theme.pal.violet, theme.accentFor(app.anim_decode));
             // tip
             const tip_a = (135.0 + 270.0 * frac) * std.math.pi / 180.0;
@@ -1518,6 +1594,11 @@ pub const App = struct {
         if (app.settings_open) app.paintSettings(p);
     }
 
+    fn modelAccent(app: *const App, serving: bool) theme.Color {
+        if (!serving) return theme.pal.violet;
+        return if (app.snap_ok) theme.pal.green else theme.pal.amber;
+    }
+
     /// The closed model selector: current model, its status dot, port, and a chevron.
     /// One compact bar replaces the per-model card list the rail used to draw.
     fn paintSelectorBar(app: *App, p: *gfx.Paint) void {
@@ -1527,7 +1608,7 @@ pub const App = struct {
         p.panel(bar_r.x, bar_r.y, bar_r.w, bar_r.h, 10, if (hot) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (hot) theme.pal.line_hi else theme.pal.line, null);
         const serving = if (app.servingIndex()) |si| si == app.selected else false;
         const loading = serving and app.server != null and app.server.?.state == .loading;
-        const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
+        const accent = app.modelAccent(serving);
         p.fillCircle(bar_r.x + 16, bar_r.y + bar_r.h / 2, 4, accent);
         if (loading) p.glow(bar_r.x + 16, bar_r.y + bar_r.h / 2, 12, 12, theme.pal.amber, 90);
         // The port and the chevron own the right end; the name is fitted to what is
@@ -1553,7 +1634,7 @@ pub const App = struct {
         const selected = true;
         const serving = if (app.servingIndex()) |si| si == i else false;
         const loading = serving and app.server != null and app.server.?.state == .loading;
-        const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
+        const accent = app.modelAccent(serving);
         const border = if (selected) theme.alpha(accent, 200) else theme.pal.line;
         p.panel(c.x, c.y, c.w, c.h, 10, if (selected) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, border, if (selected) accent else null);
 
@@ -1620,8 +1701,7 @@ pub const App = struct {
         for (app.cat.models, 0..) |m, i| {
             const r = menuRowRect(i);
             const serving = if (app.servingIndex()) |si| si == i else false;
-            const loading = serving and app.server != null and app.server.?.state == .loading;
-            const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
+            const accent = app.modelAccent(serving);
             const sel = app.selected == i;
             const hot = app.hover == .select_model and app.hover_index == i;
             p.panel(r.x, r.y, r.w, r.h, 8, if (sel or hot) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (sel) theme.alpha(accent, 200) else if (hot) theme.pal.line_hi else theme.pal.line, if (sel) accent else null);
@@ -1677,3 +1757,79 @@ pub const App = struct {
         p.text("Esc or click outside to close", .ui_small, theme.pal.text_mute, px + 28, py + 402);
     }
 };
+
+test "a live child can become healthy after the five-minute warning" {
+    // An unsignalled event looks alive to serve.exited without starting a
+    // process. Feed the timer directly so the test needs no socket or GPU.
+    const handle = w.CreateEventW(null, 1, 0, null) orelse return error.CreateEvent;
+    defer _ = w.CloseHandle(handle);
+    const now = util.nowMs(std.testing.io);
+    var mailbox: stats.Poller = .{ .port = 0 };
+    var app: App = .{
+        .gpa = std.testing.allocator,
+        .io = std.testing.io,
+        .cat = undefined,
+        .parent_env = undefined,
+        .cat_arena = undefined,
+        .serve_arena = undefined,
+        .frame = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .last_gpu_ms = now,
+        .poller = &mailbox,
+        .server = .{
+            .child = undefined,
+            .port = 0,
+            .model_index = 0,
+            .log_path = "C:/nonexistent-tensorfold-test/absent.log",
+            .started_ms = now - 352_000,
+        },
+    };
+    defer app.frame.deinit();
+    app.server.?.child.id = @ptrCast(handle);
+    app.tick();
+    try std.testing.expectEqual(serve.State.loading, app.server.?.state);
+    try std.testing.expectEqual(theme.pal.amber, app.status_color);
+    try std.testing.expect(std.mem.startsWith(u8, app.status_buf[0..app.status_len], "still loading ("));
+    mailbox.latest = .{ .ok = true, .healthy = true };
+    app.tick();
+    try std.testing.expectEqual(serve.State.serving, app.server.?.state);
+    try std.testing.expect(app.snap_ok);
+    try std.testing.expectEqual(theme.pal.green, app.status_color);
+
+    app.last_result_ms -= 6000;
+    app.tick();
+    try std.testing.expect(!app.snap_ok);
+    try std.testing.expectEqual(theme.pal.amber, app.status_color);
+    try std.testing.expect(std.mem.startsWith(u8, app.status_buf[0..app.status_len], "no reply for "));
+    try std.testing.expectEqual(serve.State.serving, app.server.?.state);
+    mailbox.latest = .{ .ok = true, .healthy = true };
+    app.tick();
+    try std.testing.expect(app.snap_ok);
+    try std.testing.expectEqual(theme.pal.green, app.status_color);
+}
+
+test "a stalled attachment counts missed seconds rather than timer ticks" {
+    var app: App = .{
+        .gpa = std.testing.allocator,
+        .io = std.testing.io,
+        .cat = undefined,
+        .parent_env = undefined,
+        .cat_arena = undefined,
+        .serve_arena = undefined,
+        .frame = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .attached_port = 1234,
+        .snap_ok = true,
+        .last_result_ms = 1000,
+    };
+    defer app.frame.deinit();
+    app.checkStall(6000);
+    try std.testing.expect(app.snap_ok);
+    app.checkStall(7000);
+    try std.testing.expect(!app.snap_ok);
+    try std.testing.expectEqualStrings("no reply for 6 s", app.status_buf[0..app.status_len]);
+    var now: i64 = 7250;
+    while (now < 12000) : (now += 250) app.checkStall(now);
+    try std.testing.expectEqual(@as(u32, 5), app.attach_failures);
+    try std.testing.expect(app.attached_port != null);
+    app.checkStall(12000);
+    try std.testing.expect(app.attached_port == null);
+}
