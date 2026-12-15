@@ -358,3 +358,11 @@ test "save refuses a linked model config with or without a target" {
     try testing.expectEqualStrings(original, try tmp.dir.readFileAlloc(io, target_rel, a, .limited(1024)));
     try testing.expect(win.GetFileAttributesW(path_w.ptr) & win.FILE_ATTRIBUTE_REPARSE_POINT != 0);
 }
+
+// The lifecycle tests live beside their code; referencing the files here puts them under
+// `zig build test` too, so one command covers both the config and the polling state machine.
+test {
+    _ = @import("app.zig");
+    _ = @import("stats.zig");
+    _ = @import("tcp.zig");
+}

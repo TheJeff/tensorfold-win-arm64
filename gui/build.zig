@@ -29,7 +29,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    unit_tests.root_module.linkSystemLibrary("kernel32", .{});
+    // tests.zig also pulls in app/stats/tcp tests, which reach user32/gdiplus symbols
+    for ([_][]const u8{ "gdiplus", "user32", "gdi32", "kernel32", "dwmapi", "ole32", "iphlpapi" }) |lib| {
+        unit_tests.root_module.linkSystemLibrary(lib, .{});
+    }
     const run_tests = b.addRunArtifact(unit_tests);
     b.step("test", "Run the GUI unit tests without opening a window").dependOn(&run_tests.step);
 }

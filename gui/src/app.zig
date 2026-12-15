@@ -777,10 +777,9 @@ pub const App = struct {
             .bind_toggle => {
                 const m = app.currentModel() orelse return;
                 m.profile.bind_all = !m.profile.bind_all;
-                models.save(app.cat_arena.allocator(), app.io, app.cat);
                 var b: [96]u8 = undefined;
                 const msg = std.fmt.bufPrint(&b, "bind {s} saved", .{if (m.profile.bind_all) "0.0.0.0" else "127.0.0.1"}) catch "bind saved";
-                app.setStatus(msg, theme.pal.violet);
+                app.persist(msg, theme.pal.violet);
             },
             .rescan => app.rescan(),
             .probe => app.sendProbe(),
@@ -824,8 +823,20 @@ pub const App = struct {
             .cache => m.profile.cache_gib = @min(value, 256),
         }
         app.editing = null;
-        models.save(app.cat_arena.allocator(), app.io, app.cat);
-        app.setStatus("launch settings saved", theme.pal.text_mute);
+        app.persist("launch settings saved", theme.pal.text_mute);
+    }
+
+    /// Writes models.json and says so only when it really landed. save() swallowed every
+    /// failure, so a sharing violation (an editor or AV scan holding the file) or a
+    /// read-only models.json reported "saved" while the edit lived only in memory.
+    fn persist(app: *App, ok_msg: []const u8, ok_color: theme.Color) void {
+        models.saveChecked(app.cat_arena.allocator(), app.io, app.cat) catch |err| {
+            var b: [96]u8 = undefined;
+            const msg = std.fmt.bufPrint(&b, "models.json not saved: {s} (applies until restart)", .{@errorName(err)}) catch "models.json not saved";
+            app.setStatus(msg, theme.pal.red);
+            return;
+        };
+        app.setStatus(ok_msg, ok_color);
     }
 
     pub fn setTheme(app: *App, i: usize) void {
