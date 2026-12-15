@@ -177,6 +177,58 @@ pub fn flagsBuf(buf: []u8, cat: models.Catalog, m: models.Model) []const u8 {
     return out.items;
 }
 
+const max_model_logs = 10;
+
+const LogEntry = struct {
+    name: []const u8,
+    modified: i96,
+    digits: []const u8,
+
+    fn newestFirst(_: void, a: LogEntry, b: LogEntry) bool {
+        if (a.modified != b.modified) return a.modified > b.modified;
+        // The strings have no leading zeros. Compare by length first so even
+        // a numeric suffix larger than an integer sorts correctly.
+        if (a.digits.len != b.digits.len) return a.digits.len > b.digits.len;
+        const order = std.mem.order(u8, a.digits, b.digits);
+        if (order != .eq) return order == .gt;
+        return std.mem.order(u8, a.name, b.name) == .lt;
+    }
+};
+
+fn pruneLogs(io: std.Io, dir: std.Io.Dir, model_basename: []const u8) !void {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const prefix = try std.fmt.allocPrint(a, "gui-{s}-", .{model_basename});
+    const suffix = ".log";
+    var logs: std.ArrayList(LogEntry) = .empty;
+    var it = dir.iterate();
+    next_entry: while (try it.next(io)) |entry| {
+        const name = entry.name;
+        if (entry.kind != .file or name.len <= prefix.len + suffix.len) continue;
+        if (!std.mem.startsWith(u8, name, prefix) or !std.mem.endsWith(u8, name, suffix)) continue;
+        for (name[prefix.len .. name.len - suffix.len]) |ch| {
+            if (!std.ascii.isDigit(ch)) continue :next_entry;
+        }
+        // The number in the filename is based on time since boot. Use the file's
+        // modification time so a prior boot's logs don't outrank more recent ones.
+        const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch continue;
+        if (stat.kind != .file) continue;
+        const owned_name = try a.dupe(u8, name);
+        try logs.append(a, .{
+            .name = owned_name,
+            .modified = stat.mtime.toNanoseconds(),
+            .digits = std.mem.trimStart(u8, owned_name[prefix.len .. name.len - suffix.len], "0"),
+        });
+    }
+
+    // Reserve a slot for the log this launch is about to create.
+    const keep = max_model_logs - 1;
+    if (logs.items.len <= keep) return;
+    std.mem.sort(LogEntry, logs.items, {}, LogEntry.newestFirst);
+    for (logs.items[keep..]) |entry| dir.deleteFile(io, entry.name) catch {};
+}
+
 pub fn spawn(
     io: std.Io,
     a: std.mem.Allocator,
@@ -192,9 +244,16 @@ pub fn spawn(
     try env.put("TENSORFOLD_NO_UPDATE_CHECK", "1");
     for (m.profile.env) |e| try env.put(e.key, e.value);
 
+    const basename = util.basename(m.dir);
+    const logs_path = try std.fmt.allocPrint(a, "{s}/logs", .{cat.root});
+    std.Io.Dir.createDirAbsolute(io, logs_path, std.Io.File.Permissions.default_dir) catch {};
+    if (std.Io.Dir.openDirAbsolute(io, logs_path, .{ .iterate = true })) |dir| {
+        defer dir.close(io);
+        pruneLogs(io, dir, basename) catch {};
+    } else |_| {}
+
     const now = util.nowMs(io);
-    const log_path = try std.fmt.allocPrint(a, "{s}/logs/gui-{s}-{d}.log", .{ cat.root, util.basename(m.dir), now });
-    std.Io.Dir.createDirAbsolute(io, try std.fmt.allocPrint(a, "{s}/logs", .{cat.root}), std.Io.File.Permissions.default_dir) catch {};
+    const log_path = try std.fmt.allocPrint(a, "{s}/gui-{s}-{d}.log", .{ logs_path, basename, now });
     const sink = std.Io.Dir.createFileAbsolute(io, log_path, .{}) catch return error.NoLog;
 
     const child = std.process.spawn(io, .{
@@ -274,4 +333,64 @@ pub fn logTail(io: std.Io, a: std.mem.Allocator, path: []const u8, max_bytes: us
     const buf = a.alloc(u8, take) catch return "";
     _ = file.readPositionalAll(io, buf, len - take) catch return "";
     return buf;
+}
+
+test "prune logs keeps the newest files for this exact model" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const count = max_model_logs + 4;
+    for (0..count) |i| {
+        var buf: [64]u8 = undefined;
+        // Reverse the suffix order to simulate newer logs from a shorter uptime.
+        const name = try std.fmt.bufPrint(&buf, "gui-Bolt-{d}.log", .{count - i});
+        const file = try tmp.dir.createFile(io, name, .{});
+        defer file.close(io);
+        try file.setTimestamps(io, .{
+            .modify_timestamp = .{ .new = .fromNanoseconds(@as(i96, i) * std.time.ns_per_s) },
+        });
+    }
+    const unrelated = [_][]const u8{
+        "gui-Foo-Bolt-1.log", "gui-Bolt-Other-1.log", "gui-Bolt-.log",
+        "gui-Bolt--1.log",    "gui-Bolt-1a.log",      "gui-Bolt-1.log.bak",
+        "server.log",
+    };
+    for (unrelated) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    try tmp.dir.createDir(io, "gui-Bolt-99.log", .default_dir);
+
+    try pruneLogs(io, tmp.dir, "Bolt");
+
+    for (1..count + 1) |id| {
+        var buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "gui-Bolt-{d}.log", .{id});
+        if (id < max_model_logs) {
+            try testing.expectEqual(.file, (try tmp.dir.statFile(io, name, .{})).kind);
+        } else {
+            try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, name, .{}));
+        }
+    }
+    for (unrelated) |name| try testing.expectEqual(.file, (try tmp.dir.statFile(io, name, .{})).kind);
+    var matching_dir = try tmp.dir.openDir(io, "gui-Bolt-99.log", .{});
+    matching_dir.close(io);
+}
+
+test "prune logs breaks equal modification times by numeric suffix" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    for (1..max_model_logs + 1) |id| {
+        var buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "gui-Bolt-{d}.log", .{id});
+        const file = try tmp.dir.createFile(io, name, .{});
+        defer file.close(io);
+        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(0) } });
+    }
+    try pruneLogs(io, tmp.dir, "Bolt");
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "gui-Bolt-1.log", .{}));
+    _ = try tmp.dir.statFile(io, "gui-Bolt-9.log", .{});
+    _ = try tmp.dir.statFile(io, "gui-Bolt-10.log", .{});
 }
