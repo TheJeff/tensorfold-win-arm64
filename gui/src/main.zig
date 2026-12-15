@@ -341,7 +341,14 @@ pub fn main(init: std.process.Init) !void {
     var app = try app_mod.App.init(init.gpa, io, root, exe, init.environ_map);
     // What the SELECTED model's engine on disk is, so the header can name it before
     // anything is served; re-probed whenever the selection moves to another engine.
-    app.refreshEngineVersion();
+    // A demo capture needs neither a GPU nor an engine subprocess (which
+    // would also truncate logs/.engine-version.txt in the target checkout).
+    const demo_shot = shot and wait_s == 0 and load_index == null and attach_port == null;
+    if (!demo_shot) {
+        app.nvml = @import("gpu.zig").Nvml.open();
+        app.gpu_info = app.nvml.sample();
+        app.refreshEngineVersion();
+    }
 
     // before the headless --shot path, so skins apply to captures too
     if (skin.len > 0) {
@@ -364,7 +371,7 @@ pub fn main(init: std.process.Init) !void {
     if (select_index) |idx| {
         if (idx < app.cat.models.len) {
             app.selected = idx;
-            app.refreshEngineVersion();
+            if (!demo_shot) app.refreshEngineVersion();
         }
     }
 

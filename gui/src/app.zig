@@ -166,8 +166,6 @@ pub const App = struct {
         };
         app.cat = models.load(io, arena.allocator(), root, exe, parent_env);
         settings.load(io, root, arena.allocator());
-        app.nvml = gpu.Nvml.open();
-        app.gpu_info = app.nvml.sample();
         app.host = hostmem.sample();
         return app;
     }
