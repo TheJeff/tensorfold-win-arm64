@@ -199,7 +199,7 @@ fn fillDemo(app: *app_mod.App) void {
         .ok = true,
         .healthy = true,
         .model = "Nemotron-3.5-Bolt",
-        .version = if (app.engine_version.len > 0) app.engine_version else "dev",
+        .version = if (app.engine_version.len > 0) app.engine_version else "1.2.6",
         .backend = "cuda",
         .decode_tps = 88.7,
         .prefill_tps = 2463,
@@ -218,6 +218,18 @@ fn fillDemo(app: *app_mod.App) void {
         .kv_ratio = 0.42,
         .http_total = 9_812,
     };
+    // The sample frame never opens NVML. Show the same memory budget and
+    // allocations as its simulated engine, even on hosts without a GPU.
+    app.gpu_info = .{
+        .ok = true,
+        .name = "Sample GPU",
+        .total = app.snap.mem_limit,
+        .used = app.snap.mem_active + app.snap.mem_cache,
+        .util_gpu = 82,
+        .util_mem = 57,
+        .temp_c = 63,
+        .power_mw = 54_600,
+    };
     const now = util.nowMs(app.io);
     var i: usize = 0;
     while (i < 300) : (i += 1) {
@@ -235,17 +247,6 @@ fn fillDemo(app: *app_mod.App) void {
     // No setStatus here: the header chip and the log both say this frame is sample
     // data, and a green "serving" would contradict them.
 }
-
-const WarmCtx = struct {
-    client: *std.http.Client,
-    port: u16,
-    model: []const u8,
-
-    fn run(ctx: *WarmCtx) void {
-        const ok = stats.warmup(ctx.client, ctx.port, ctx.model, 512);
-        std.debug.print("warmup ok={}\n", .{ok});
-    }
-};
 
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
@@ -341,7 +342,14 @@ pub fn main(init: std.process.Init) !void {
     var app = try app_mod.App.init(init.gpa, io, root, exe, init.environ_map);
     // What the SELECTED model's engine on disk is, so the header can name it before
     // anything is served; re-probed whenever the selection moves to another engine.
-    app.refreshEngineVersion();
+    // A demo capture needs neither a GPU nor an engine subprocess (which
+    // would also truncate logs/.engine-version.txt in the target checkout).
+    const demo_shot = shot and wait_s == 0 and load_index == null and attach_port == null;
+    if (!demo_shot) {
+        app.nvml = @import("gpu.zig").Nvml.open();
+        app.gpu_info = app.nvml.sample();
+        app.refreshEngineVersion();
+    }
 
     // before the headless --shot path, so skins apply to captures too
     if (skin.len > 0) {
@@ -364,7 +372,7 @@ pub fn main(init: std.process.Init) !void {
     if (select_index) |idx| {
         if (idx < app.cat.models.len) {
             app.selected = idx;
-            app.refreshEngineVersion();
+            if (!demo_shot) app.refreshEngineVersion();
         }
     }
 
@@ -376,21 +384,16 @@ pub fn main(init: std.process.Init) !void {
             while (elapsed < wait_s * 4) : (elapsed += 1) {
                 w.Sleep(250);
                 app.tick();
-                const target: ?u16 = if (app.server) |s| (if (s.state == .serving) s.port else null) else app.attached_port;
+                const target: ?u16 = if (app.server) |s| (if (s.state == .serving) s.port else null) else if (app.snap_ok) app.attached_port else null;
                 if (target) |port| {
                     if (no_warm) break;
                     if (!warmed) {
                         warmed = true;
                         warm_start = elapsed;
-                        const ctx = try init.gpa.create(WarmCtx);
-                        const model_copy = init.arena.allocator().dupe(u8, app.snap.model) catch app.snap.model;
-                        ctx.* = .{ .client = &app.client, .port = port, .model = model_copy };
-                        _ = std.Thread.spawn(.{}, WarmCtx.run, .{ctx}) catch {};
+                        stats.startWarmup(port, app.snap.model, 512) catch {};
                     } else if (elapsed - warm_start > 28) break;
                 }
-                if (app.server) |s| {
-                    if (s.state == .failed) break;
-                }
+                if (load_index != null and app.server == null) break;
             }
             std.debug.print("after wait: server={s} ok={} decode={d:.1} model={s}\n", .{
                 if (app.server) |s| @tagName(s.state) else "none",

@@ -59,32 +59,44 @@ pub fn pidOnPort(port: u16) ?u32 {
     return null;
 }
 
-pub fn imageName(pid: u32, out: []u16) ?[]const u16 {
-    const h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return null;
-    defer _ = CloseHandle(h);
-    var cap: u32 = @intCast(out.len);
-    if (QueryFullProcessImageNameW(h, 0, out.ptr, &cap) == 0) return null;
-    return out[0..cap];
+/// Per-model engine builds can add a suffix to the executable name. Only
+/// inspect the basename so a matching directory cannot authorize a stop.
+fn isEngineImage(path: []const u8) bool {
+    const name = std.fs.path.basename(path);
+    return std.ascii.startsWithIgnoreCase(name, "tensorfold-native") and std.ascii.endsWithIgnoreCase(name, ".exe");
 }
 
-pub fn terminate(pid: u32) bool {
-    const h = OpenProcess(PROCESS_TERMINATE, 0, pid) orelse return false;
-    defer _ = CloseHandle(h);
-    return TerminateProcess(h, 0) != 0;
+test "engine check accepts suffixed executables but ignores parent directories" {
+    try std.testing.expect(isEngineImage("tensorfold-native.exe"));
+    try std.testing.expect(isEngineImage("C:/bin/TensorFold-Native-FITQ.EXE"));
+    try std.testing.expect(!isEngineImage("C:/tensorfold-native.exe/other.exe"));
+    try std.testing.expect(!isEngineImage("other-tensorfold-native.exe"));
+    try std.testing.expect(!isEngineImage("tensorfold-native.exe.bak"));
 }
 
-/// True when the process listening on `port` is a TensorFold server. Refuses to
-/// touch anything else, so an unrelated program on that port survives.
+fn isEngineProcess(h: *anyopaque) bool {
+    var path: [512]u16 = undefined;
+    var len: u32 = path.len;
+    if (QueryFullProcessImageNameW(h, 0, &path, &len) == 0) return false;
+    var utf8: [path.len * 3]u8 = undefined;
+    const n = std.unicode.utf16LeToUtf8(&utf8, path[0..len]) catch return false;
+    return isEngineImage(utf8[0..n]);
+}
+
+/// A busy engine may take longer than the initial HTTP probe budget. Attaching
+/// only needs query access. A later stop always checks its own handle again.
 pub fn isTensorfoldServer(port: u16) bool {
     const pid = pidOnPort(port) orelse return false;
-    var name_buf: [512]u16 = undefined;
-    const name = imageName(pid, &name_buf) orelse return false;
-    var utf8: [1024]u8 = undefined;
-    const n = std.unicode.utf16LeToUtf8(&utf8, name) catch return false;
-    return std.mem.indexOf(u8, utf8[0..n], "tensorfold-native") != null;
+    const h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return false;
+    defer _ = CloseHandle(h);
+    return isEngineProcess(h);
 }
 
-pub fn stopServer(port: u16) bool {
+/// Resolve the listener once. Checking and terminating through the same handle
+/// also protects against PID reuse between the image check and TerminateProcess.
+pub fn stopTensorfoldServer(port: u16) bool {
     const pid = pidOnPort(port) orelse return false;
-    return terminate(pid);
+    const h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid) orelse return false;
+    defer _ = CloseHandle(h);
+    return isEngineProcess(h) and TerminateProcess(h, 0) != 0;
 }
