@@ -78,6 +78,34 @@ pub const History = struct {
     }
 };
 
+/// A paired checkpoint is only a candidate. Follow the actual command, then
+/// the environment that serve.spawn builds (profile overrides inherited).
+fn launchDrafter(a: std.mem.Allocator, cat: models.Catalog, m: models.Model, inherited: []const u8) ![]const u8 {
+    const argv = try serve.buildArgv(a, cat, m);
+    for (argv[1..], 1..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--drafter") and i + 1 < argv.len) return argv[i + 1];
+    }
+    var path = inherited;
+    for (m.profile.env) |e| {
+        if (std.ascii.eqlIgnoreCase(e.key, "BOLT_DRAFT")) path = e.value;
+    }
+    return path;
+}
+
+test "serve plan follows expanded arguments and environment, ignoring an unused pairing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat: models.Catalog = .{ .exe = "engine", .root = "root", .models = &.{}, .warnings = &.{} };
+    var m: models.Model = .{ .dir = "dir", .name = "model", .family = "", .quant = "", .drafter = "unused" };
+    try std.testing.expectEqualStrings("", try launchDrafter(a, cat, m, ""));
+    try std.testing.expectEqualStrings("parent", try launchDrafter(a, cat, m, "parent"));
+    m.profile.env = &.{.{ .key = "BOLT_DRAFT", .value = "env" }};
+    try std.testing.expectEqualStrings("env", try launchDrafter(a, cat, m, "parent"));
+    m.profile.extra_args = &.{ "--drafter", "explicit" };
+    try std.testing.expectEqualStrings("explicit", try launchDrafter(a, cat, m, "parent"));
+}
+
 pub const App = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -991,9 +1019,9 @@ pub const App = struct {
                 }
                 if (show_drafter) {
                     p.textTracking("DRAFTER", .ui_label, theme.pal.text_mute, 38, y, 1);
-                    var dr_buf: [128]u8 = undefined;
-                    const dr = if (m.drafter.len > 0) std.fmt.bufPrint(&dr_buf, "{s}", .{util.basename(m.drafter)}) catch "—" else "none (no speculation)";
-                    p.textFit(dr, .mono, if (m.drafter.len > 0) theme.pal.text_dim else theme.pal.text_mute, 38, y + 12, 280);
+                    const dr = launchDrafter(app.frame.allocator(), app.cat, m.*, app.parent_env.get("BOLT_DRAFT") orelse "") catch "—";
+                    const label_text = if (dr.len > 0) std.fs.path.basename(dr) else "MTP head / none";
+                    p.textFit(label_text, .mono, if (dr.len > 0) theme.pal.text_dim else theme.pal.text_mute, 38, y + 12, 280);
                     y += row_h;
                 }
                 if (show_flags) {
