@@ -199,7 +199,7 @@ fn fillDemo(app: *app_mod.App) void {
         .ok = true,
         .healthy = true,
         .model = "Nemotron-3.5-Bolt",
-        .version = if (app.engine_version.len > 0) app.engine_version else "dev",
+        .version = if (app.engine_version.len > 0) app.engine_version else "1.2.6",
         .backend = "cuda",
         .decode_tps = 88.7,
         .prefill_tps = 2463,
@@ -217,6 +217,18 @@ fn fillDemo(app: *app_mod.App) void {
         .mem_limit = @as(u64, 96) << 30,
         .kv_ratio = 0.42,
         .http_total = 9_812,
+    };
+    // The sample frame never opens NVML. Show the same memory budget and
+    // allocations as its simulated engine, even on hosts without a GPU.
+    app.gpu_info = .{
+        .ok = true,
+        .name = "Sample GPU",
+        .total = app.snap.mem_limit,
+        .used = app.snap.mem_active + app.snap.mem_cache,
+        .util_gpu = 82,
+        .util_mem = 57,
+        .temp_c = 63,
+        .power_mw = 54_600,
     };
     const now = util.nowMs(app.io);
     var i: usize = 0;
@@ -378,7 +390,7 @@ pub fn main(init: std.process.Init) !void {
                     if (!warmed) {
                         warmed = true;
                         warm_start = elapsed;
-                        try stats.startWarmup(port, app.snap.model, 512);
+                        stats.startWarmup(port, app.snap.model, 512) catch {};
                     } else if (elapsed - warm_start > 28) break;
                 }
                 if (load_index != null and app.server == null) break;
