@@ -182,9 +182,15 @@ const max_model_logs = 10;
 const LogEntry = struct {
     name: []const u8,
     modified: i96,
+    digits: []const u8,
 
     fn newestFirst(_: void, a: LogEntry, b: LogEntry) bool {
         if (a.modified != b.modified) return a.modified > b.modified;
+        // The strings have no leading zeros. Compare by length first so even
+        // a numeric suffix larger than an integer sorts correctly.
+        if (a.digits.len != b.digits.len) return a.digits.len > b.digits.len;
+        const order = std.mem.order(u8, a.digits, b.digits);
+        if (order != .eq) return order == .gt;
         return std.mem.order(u8, a.name, b.name) == .lt;
     }
 };
@@ -208,7 +214,12 @@ fn pruneLogs(io: std.Io, dir: std.Io.Dir, model_basename: []const u8) !void {
         // modification time so a prior boot's logs don't outrank more recent ones.
         const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch continue;
         if (stat.kind != .file) continue;
-        try logs.append(a, .{ .name = try a.dupe(u8, name), .modified = stat.mtime.toNanoseconds() });
+        const owned_name = try a.dupe(u8, name);
+        try logs.append(a, .{
+            .name = owned_name,
+            .modified = stat.mtime.toNanoseconds(),
+            .digits = std.mem.trimStart(u8, owned_name[prefix.len .. name.len - suffix.len], "0"),
+        });
     }
 
     // Reserve a slot for the log this launch is about to create.
@@ -363,4 +374,23 @@ test "prune logs keeps the newest files for this exact model" {
     for (unrelated) |name| try testing.expectEqual(.file, (try tmp.dir.statFile(io, name, .{})).kind);
     var matching_dir = try tmp.dir.openDir(io, "gui-Bolt-99.log", .{});
     matching_dir.close(io);
+}
+
+test "prune logs breaks equal modification times by numeric suffix" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    for (1..max_model_logs + 1) |id| {
+        var buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "gui-Bolt-{d}.log", .{id});
+        const file = try tmp.dir.createFile(io, name, .{});
+        defer file.close(io);
+        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(0) } });
+    }
+    try pruneLogs(io, tmp.dir, "Bolt");
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "gui-Bolt-1.log", .{}));
+    _ = try tmp.dir.statFile(io, "gui-Bolt-9.log", .{});
+    _ = try tmp.dir.statFile(io, "gui-Bolt-10.log", .{});
 }
