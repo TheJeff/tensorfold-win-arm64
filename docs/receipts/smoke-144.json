@@ -1,0 +1,57 @@
+[
+ {
+  "name": "health version is 1.4.4",
+  "status": "passed",
+  "message": "version='1.4.4'"
+ },
+ {
+  "name": "GUI contract: every key gui/src/stats.zig reads",
+  "status": "passed",
+  "message": "21 required keys present; optional absent now: health.memory.limit, stats?poll=1.fill_prompt_tokens, stats?poll=1.fill_tokens_left, stats.memory.limit, /metrics requests_total (auth off)"
+ },
+ {
+  "name": "structured output (json_schema, tfgrammar.dll)",
+  "status": "passed",
+  "message": "HTTP 200, 4.6s: '{\\n  \"city\": \"Ottawa\",\\n  \"population_millions\": 41.0\\n}'"
+ },
+ {
+  "name": "text reply, drafted == draft:false",
+  "status": "passed",
+  "message": "'Winding roughly 215 miles from its source in the Cotswolds of Gloucestershire to the sea at the Thames Est' (0.8s) | plain 'Winding roughly 215 miles from its source in the Cotswolds of Gloucestershire to the sea at the Thames Est'"
+ },
+ {
+  "name": "image p1_sign_small_square.jpg (max_tokens 600: the model reasons first)",
+  "status": "passed",
+  "message": "HTTP 200, 1.0s, prompt_tokens=140: 'LLOYD GEORGE' (accept ['LLOYED GEORGE', 'LLOYD GEORGE'])"
+ },
+ {
+  "name": "image p2_baskets.png (max_tokens 600: the model reasons first)",
+  "status": "passed",
+  "message": "HTTP 200, 3.1s, prompt_tokens=661: '6' (accept ['6', 'six'])"
+ },
+ {
+  "name": "image p3_cat.webp (max_tokens 600: the model reasons first)",
+  "status": "passed",
+  "message": "HTTP 200, 3.1s, prompt_tokens=807: 'Green' (accept ['yellow', 'green'])"
+ },
+ {
+  "name": "image p4_apples.jpg (max_tokens 600: the model reasons first)",
+  "status": "passed",
+  "message": "HTTP 200, 1.5s, prompt_tokens=1237: '3' (accept ['3', 'three'])"
+ },
+ {
+  "name": "image p5_stop_sign.png (max_tokens 600: the model reasons first)",
+  "status": "passed",
+  "message": "HTTP 200, 1.1s, prompt_tokens=938: 'STOP' (accept ['STOP'])"
+ },
+ {
+  "name": "image p6_bridge_wide.jpg (max_tokens 600: the model reasons first)",
+  "status": "passed",
+  "message": "HTTP 200, 7.7s, prompt_tokens=3642: '3' (accept ['3', 'three'])"
+ },
+ {
+  "name": "corrupt WebP refused with 400",
+  "status": "passed",
+  "message": "HTTP 400: '{\"error\": {\"message\": \"image 1 could not be decoded; send PNG, JPEG or WebP\", \"type\": \"invalid_request_error\"}}'"
+ }
+]
