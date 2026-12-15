@@ -1,6 +1,7 @@
 //! Polls the local TensorFold server: /health, /stats and /metrics, then
 //! reduces the replies to the numbers the dashboard draws.
 const std = @import("std");
+const win = @import("win32.zig");
 
 pub const Snapshot = struct {
     ok: bool = false,
@@ -30,6 +31,111 @@ pub const Snapshot = struct {
     ctx_window: u64 = 0,
     lanes: u64 = 0,
 };
+
+/// Both the mailbox and the UI have their own storage. Copying a Snapshot
+/// alone would leave its slices pointing into the previous owner's buffers.
+pub const Strings = struct {
+    model: [1024]u8 = undefined,
+    version: [128]u8 = undefined,
+    backend: [128]u8 = undefined,
+
+    pub fn copy(self: *Strings, source: Snapshot) Snapshot {
+        var dest = source;
+        inline for (.{ "model", "version", "backend" }) |field| {
+            const value = @field(source, field);
+            const buf = &@field(self, field);
+            var n = @min(value.len, buf.len);
+            while (n > 0 and n < value.len and value[n] & 0xc0 == 0x80) n -= 1;
+            @memcpy(buf[0..n], value[0..n]);
+            @field(dest, field) = buf[0..n];
+        }
+        return dest;
+    }
+};
+
+/// One mailbox per attachment/load, even when the next server uses the same
+/// port. Zig 0.17 Client.fetch has no connect/read deadline (connectTcpOptions
+/// doesn't forward timeout either). A stalled worker owns everything it uses
+/// and frees itself on return, so switching targets and closing never join it.
+pub const Poller = struct {
+    port: u16,
+    lock: win.SRWLOCK = .{},
+    changed: win.CONDITION_VARIABLE = .{},
+    stopped: bool = false,
+    strings: Strings = .{},
+    latest: ?Snapshot = null,
+
+    pub fn start(port: u16) !*Poller {
+        const self = try std.heap.page_allocator.create(Poller);
+        errdefer std.heap.page_allocator.destroy(self);
+        self.* = .{ .port = port };
+        const thread = try std.Thread.spawn(.{}, run, .{self});
+        thread.detach();
+        return self;
+    }
+
+    pub fn stop(self: *Poller) void {
+        win.AcquireSRWLockExclusive(&self.lock);
+        defer win.ReleaseSRWLockExclusive(&self.lock);
+        self.stopped = true;
+        win.WakeConditionVariable(&self.changed);
+    }
+
+    /// Timer ticks never wait. Only an initial port probe gets a small budget.
+    /// Consume each result once so a faster --shot loop cannot count one
+    /// missed poll as several consecutive failures.
+    pub fn take(self: *Poller, strings: *Strings, wait_ms: u32) ?Snapshot {
+        win.AcquireSRWLockExclusive(&self.lock);
+        defer win.ReleaseSRWLockExclusive(&self.lock);
+        if (self.latest == null and wait_ms != 0)
+            _ = win.SleepConditionVariableSRW(&self.changed, &self.lock, wait_ms, 0);
+        const result = self.latest orelse return null;
+        self.latest = null;
+        return strings.copy(result);
+    }
+
+    fn run(self: *Poller) void {
+        const a = std.heap.page_allocator;
+        defer a.destroy(self);
+        var threaded = std.Io.Threaded.init(a, .{});
+        defer threaded.deinit();
+        var client: std.http.Client = .{ .allocator = a, .io = threaded.io() };
+        defer client.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+
+        while (true) {
+            const started = win.GetTickCount64();
+            _ = arena.reset(.retain_capacity);
+            var snap: Snapshot = .{};
+            _ = poll(&client, arena.allocator(), self.port, &snap);
+
+            win.AcquireSRWLockExclusive(&self.lock);
+            defer win.ReleaseSRWLockExclusive(&self.lock);
+            if (self.stopped) return;
+            self.latest = self.strings.copy(snap);
+            win.WakeConditionVariable(&self.changed);
+            const elapsed = win.GetTickCount64() - started;
+            if (elapsed < 1000)
+                _ = win.SleepConditionVariableSRW(&self.changed, &self.lock, @intCast(1000 - elapsed), 0);
+            if (self.stopped) return;
+        }
+    }
+};
+
+test "taking a poll isolates strings and consumes the result once" {
+    var mailbox: Poller = .{ .port = 0 };
+    var ui: Strings = .{};
+    var name = "original".*;
+    mailbox.latest = mailbox.strings.copy(.{ .model = &name, .version = "1", .backend = "cuda" });
+    name[0] = 'X';
+    const snap = mailbox.take(&ui, 0).?;
+    try std.testing.expect(mailbox.take(&ui, 0) == null);
+    mailbox.latest = mailbox.strings.copy(.{ .model = "next", .version = "2", .backend = "cpu" });
+    try std.testing.expectEqualStrings("original", snap.model);
+    try std.testing.expectEqualStrings("1", snap.version);
+    try std.testing.expectEqualStrings("cuda", snap.backend);
+}
 
 fn objGet(v: std.json.Value, key: []const u8) ?std.json.Value {
     return switch (v) {
@@ -125,7 +231,8 @@ pub fn poll(
 
     var health_buf: [64 << 10]u8 = undefined;
     const health_body = httpGet(client, port, "/health", &health_buf) catch return false;
-    const health = std.json.parseFromSliceLeaky(std.json.Value, a, health_body, .{}) catch return false;
+    // The returned strings must survive health_buf until the worker copies them.
+    const health = std.json.parseFromSliceLeaky(std.json.Value, a, health_body, .{ .allocate = .alloc_always }) catch return false;
     out.ok = true;
     out.healthy = std.mem.eql(u8, str(objGet(health, "status")), "ok");
     out.model = str(objGet(health, "model"));

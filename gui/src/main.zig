@@ -372,7 +372,7 @@ pub fn main(init: std.process.Init) !void {
             while (elapsed < wait_s * 4) : (elapsed += 1) {
                 w.Sleep(250);
                 app.tick();
-                const target: ?u16 = if (app.server) |s| (if (s.state == .serving) s.port else null) else app.attached_port;
+                const target: ?u16 = if (app.server) |s| (if (s.state == .serving) s.port else null) else if (app.snap_ok) app.attached_port else null;
                 if (target) |port| {
                     if (no_warm) break;
                     if (!warmed) {
@@ -381,9 +381,7 @@ pub fn main(init: std.process.Init) !void {
                         try stats.startWarmup(port, app.snap.model, 512);
                     } else if (elapsed - warm_start > 28) break;
                 }
-                if (app.server) |s| {
-                    if (s.state == .failed) break;
-                }
+                if (load_index != null and app.server == null) break;
             }
             std.debug.print("after wait: server={s} ok={} decode={d:.1} model={s}\n", .{
                 if (app.server) |s| @tagName(s.state) else "none",
