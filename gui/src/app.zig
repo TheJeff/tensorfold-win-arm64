@@ -431,9 +431,13 @@ pub const App = struct {
                             app.setStatus("serving", theme.pal.green);
                             app.history.clear();
                         }
-                    } else if (elapsed > 300) {
-                        s.state = .failed;
-                        app.setStatus("no answer from the server after 5 min", theme.pal.red);
+                    }
+                    // Large checkpoints can take longer than five minutes. Only
+                    // process exit ends a load before /health says it is ready.
+                    if (s.state == .loading and elapsed >= 300) {
+                        var buf: [96]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&buf, "still loading ({d} s) — see log", .{elapsed}) catch "still loading — see log";
+                        app.setStatus(msg, theme.pal.amber);
                     }
                 }
                 if (s.state == .serving) {
