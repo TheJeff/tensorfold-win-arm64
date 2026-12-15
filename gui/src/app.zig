@@ -288,8 +288,10 @@ pub const App = struct {
             app.setStatus("could not start server monitor", theme.pal.red);
             return false;
         };
-        const first = worker.take(&app.snap_strings, 600) orelse stats.Snapshot{};
-        if (automatic and !first.ok) {
+        const first = worker.take(&app.snap_strings, 600);
+        // A pending poll may already have passed /health and be waiting for
+        // counters. Keep that worker when the listener is a known engine.
+        if (automatic and !(if (first) |reply| reply.ok else tcp.isTensorfoldServer(port))) {
             worker.stop();
             return false;
         }
@@ -302,9 +304,13 @@ pub const App = struct {
         };
         app.refreshEngineVersion();
         app.history.clear();
-        app.snap = first;
-        app.snap_ok = first.ok;
-        if (first.ok) {
+        app.snap = first orelse .{};
+        app.snap_ok = app.snap.ok;
+        if (first == null) {
+            app.setStatus("attached · waiting for first reply", theme.pal.amber);
+            return true;
+        }
+        if (app.snap_ok) {
             // Ask the endpoint what it is serving and bind the selection to that,
             // instead of to whichever entry happens to declare the port first.
             if (app.claimedIndex(app.snap.model)) |i| {

@@ -59,18 +59,44 @@ pub fn pidOnPort(port: u16) ?u32 {
     return null;
 }
 
+/// Per-model engine builds can add a suffix to the executable name. Only
+/// inspect the basename so a matching directory cannot authorize a stop.
+fn isEngineImage(path: []const u8) bool {
+    const name = std.fs.path.basename(path);
+    return std.ascii.startsWithIgnoreCase(name, "tensorfold-native") and std.ascii.endsWithIgnoreCase(name, ".exe");
+}
+
+test "engine check accepts suffixed executables but ignores parent directories" {
+    try std.testing.expect(isEngineImage("tensorfold-native.exe"));
+    try std.testing.expect(isEngineImage("C:/bin/TensorFold-Native-FITQ.EXE"));
+    try std.testing.expect(!isEngineImage("C:/tensorfold-native.exe/other.exe"));
+    try std.testing.expect(!isEngineImage("other-tensorfold-native.exe"));
+    try std.testing.expect(!isEngineImage("tensorfold-native.exe.bak"));
+}
+
+fn isEngineProcess(h: *anyopaque) bool {
+    var path: [512]u16 = undefined;
+    var len: u32 = path.len;
+    if (QueryFullProcessImageNameW(h, 0, &path, &len) == 0) return false;
+    var utf8: [path.len * 3]u8 = undefined;
+    const n = std.unicode.utf16LeToUtf8(&utf8, path[0..len]) catch return false;
+    return isEngineImage(utf8[0..n]);
+}
+
+/// A busy engine may take longer than the initial HTTP probe budget. Attaching
+/// only needs query access. A later stop always checks its own handle again.
+pub fn isTensorfoldServer(port: u16) bool {
+    const pid = pidOnPort(port) orelse return false;
+    const h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return false;
+    defer _ = CloseHandle(h);
+    return isEngineProcess(h);
+}
+
 /// Resolve the listener once. Checking and terminating through the same handle
 /// also protects against PID reuse between the image check and TerminateProcess.
 pub fn stopTensorfoldServer(port: u16) bool {
     const pid = pidOnPort(port) orelse return false;
     const h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid) orelse return false;
     defer _ = CloseHandle(h);
-
-    var path: [512]u16 = undefined;
-    var len: u32 = path.len;
-    if (QueryFullProcessImageNameW(h, 0, &path, &len) == 0) return false;
-    var utf8: [path.len * 3]u8 = undefined;
-    const n = std.unicode.utf16LeToUtf8(&utf8, path[0..len]) catch return false;
-    if (!std.ascii.eqlIgnoreCase(std.fs.path.basename(utf8[0..n]), "tensorfold-native.exe")) return false;
-    return TerminateProcess(h, 0) != 0;
+    return isEngineProcess(h) and TerminateProcess(h, 0) != 0;
 }
