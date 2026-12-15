@@ -73,6 +73,26 @@ pub fn httpGet(client: *std.http.Client, port: u16, path: []const u8, buf: []u8)
     return w.buffered();
 }
 
+/// A completion can outlive a rescan, the next snapshot, or the window itself.
+/// Give it a private model name and I/O state so shutdown never has to join it.
+pub fn startWarmup(port: u16, model: []const u8, max_tokens: u32) !void {
+    const copy = try std.heap.page_allocator.dupe(u8, model);
+    errdefer std.heap.page_allocator.free(copy);
+    const thread = try std.Thread.spawn(.{}, runWarmup, .{ port, copy, max_tokens });
+    thread.detach();
+}
+
+fn runWarmup(port: u16, model: []const u8, max_tokens: u32) void {
+    const a = std.heap.page_allocator;
+    defer a.free(model);
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    var client: std.http.Client = .{ .allocator = a, .io = threaded.io() };
+    defer client.deinit();
+    const ok = warmup(&client, port, model, max_tokens);
+    std.debug.print("warmup ok={}\n", .{ok});
+}
+
 /// One short chat request so the dashboard has decode numbers to show.
 pub fn warmup(client: *std.http.Client, port: u16, model: []const u8, max_tokens: u32) bool {
     var url_buf: [256]u8 = undefined;

@@ -236,17 +236,6 @@ fn fillDemo(app: *app_mod.App) void {
     // data, and a green "serving" would contradict them.
 }
 
-const WarmCtx = struct {
-    client: *std.http.Client,
-    port: u16,
-    model: []const u8,
-
-    fn run(ctx: *WarmCtx) void {
-        const ok = stats.warmup(ctx.client, ctx.port, ctx.model, 512);
-        std.debug.print("warmup ok={}\n", .{ok});
-    }
-};
-
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const io = init.io;
@@ -389,10 +378,7 @@ pub fn main(init: std.process.Init) !void {
                     if (!warmed) {
                         warmed = true;
                         warm_start = elapsed;
-                        const ctx = try init.gpa.create(WarmCtx);
-                        const model_copy = init.arena.allocator().dupe(u8, app.snap.model) catch app.snap.model;
-                        ctx.* = .{ .client = &app.client, .port = port, .model = model_copy };
-                        _ = std.Thread.spawn(.{}, WarmCtx.run, .{ctx}) catch {};
+                        try stats.startWarmup(port, app.snap.model, 512);
                     } else if (elapsed - warm_start > 28) break;
                 }
                 if (app.server) |s| {

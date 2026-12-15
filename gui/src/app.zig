@@ -380,16 +380,6 @@ pub const App = struct {
         app.snap_ok = false;
     }
 
-    const ProbeCtx = struct {
-        client: *std.http.Client,
-        port: u16,
-        model: []const u8,
-
-        fn run(c: *ProbeCtx) void {
-            _ = stats.warmup(c.client, c.port, c.model, 96);
-        }
-    };
-
     /// Fires one short completion so the counters and chart show activity.
     pub fn sendProbe(app: *App) void {
         const port: u16 = if (app.server) |s| s.port else if (app.attached_port) |p| p else {
@@ -397,9 +387,10 @@ pub const App = struct {
             return;
         };
         const model_name: []const u8 = if (app.snap.model.len > 0) app.snap.model else if (app.servingIndex()) |i| app.cat.models[i].name else "";
-        const ctx = app.cat_arena.allocator().create(ProbeCtx) catch return;
-        ctx.* = .{ .client = &app.client, .port = port, .model = model_name };
-        _ = std.Thread.spawn(.{}, ProbeCtx.run, .{ctx}) catch {};
+        stats.startWarmup(port, model_name, 96) catch {
+            app.setStatus("could not start test prompt", theme.pal.amber);
+            return;
+        };
         app.setStatus("test prompt sent — watch the counters", theme.pal.violet);
     }
 
