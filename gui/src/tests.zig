@@ -2,6 +2,7 @@ const std = @import("std");
 const models = @import("models.zig");
 const serve = @import("serve.zig");
 const util = @import("util.zig");
+const win = @import("win32.zig");
 
 const testing = std.testing;
 const io = testing.io;
@@ -11,7 +12,7 @@ fn tempRoot(a: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
     return dir.realPathFileAlloc(io, ".", a);
 }
 
-test "load matches whole model paths and relative basenames" {
+test "load matches whole model paths and relative suffixes" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -32,7 +33,8 @@ test "load matches whole model paths and relative basenames" {
     for (full_path) |*ch| ch.* = if (ch.* == '\\') '/' else std.ascii.toLower(ch.*);
     const config = try std.json.Stringify.valueAlloc(a, .{ .models = .{
         .{ .dir = full_path, .port = 9011 },
-        .{ .dir = "checkpoints\\oTHER\\", .port = 9012 },
+        .{ .dir = "mOdElS\\oTHER\\", .port = 9012 },
+        .{ .dir = "checkpoints\\oTHER\\", .port = 9016 },
         .{ .dir = "C:/different/models/SameName", .port = 9013 },
         .{ .dir = "", .port = 9014 },
         .{ .port = 9015 },
@@ -88,7 +90,9 @@ test "save creates an escaped catalog and preserves unrelated JSON on replacemen
 
     try tmp.dir.writeFile(io, .{ .sub_path = models.config_rel, .data =
         \\{"exe":"C:\\my \"engine\"\\tensorfold.exe","other":1.234567890123456789,
-        \\ "models":[{"dir":"c:/MY MODELS/bOLT","bind_all":true,"note":{"path":"C:\\my \"engine\"\\tensorfold.exe"}},
+        \\ "models":[{"dir":"c:/MY MODELS/bOLT","bind_all":true,"note":{"path":"C:\\my \"engine\"\\tensorfold.exe"},
+        \\            "env":{"CUSTOM_PATH":"C:\\my \"engine\"\\tensorfold.exe"},"extra_args":["--path","C:\\my \"engine\"\\tensorfold.exe"],
+        \\            "name":"bolt-id","exe":"C:\\my \"engine\"\\tensorfold.exe","drafter":"C:\\Drafters\\Bolt","argv":["serve","{dir}"]},
         \\           {"dir":"Missing","port":7777,"argv":["--vision"]},
         \\           {"dir":"Foo-Bolt","port":8888}]}
     });
@@ -108,6 +112,12 @@ test "save creates an escaped catalog and preserves unrelated JSON on replacemen
     try testing.expectEqualStrings("2", row.get("cache_gib").?.number_string);
     try testing.expectEqual(false, row.get("bind_all").?.bool);
     try testing.expectEqualStrings(exe, row.get("note").?.object.get("path").?.string);
+    try testing.expectEqualStrings(exe, row.get("env").?.object.get("CUSTOM_PATH").?.string);
+    try testing.expectEqualStrings(exe, row.get("extra_args").?.array.items[1].string);
+    try testing.expectEqualStrings("bolt-id", row.get("name").?.string);
+    try testing.expectEqualStrings(exe, row.get("exe").?.string);
+    try testing.expectEqualStrings("C:\\Drafters\\Bolt", row.get("drafter").?.string);
+    try testing.expectEqualStrings("{dir}", row.get("argv").?.array.items[1].string);
     try testing.expectEqualStrings("Missing", rows[1].object.get("dir").?.string);
     try testing.expectEqualStrings("7777", rows[1].object.get("port").?.number_string);
     try testing.expectEqualStrings("--vision", rows[1].object.get("argv").?.array.items[0].string);
@@ -130,7 +140,11 @@ test "save leaves malformed or unexpected config untouched" {
     const cat: models.Catalog = .{ .root = root, .exe = "engine.exe", .models = &.{}, .warnings = &.{} };
     for ([_][]const u8{ "{\"models\":[", "{\"models\":{}}" }) |contents| {
         try tmp.dir.writeFile(io, .{ .sub_path = models.config_rel, .data = contents });
-        models.save(a, io, cat);
+        if (std.mem.eql(u8, contents, "{\"models\":{}}")) {
+            try testing.expectError(error.InvalidModelConfig, models.saveChecked(a, io, cat));
+        } else {
+            try testing.expectError(error.UnexpectedEndOfInput, models.saveChecked(a, io, cat));
+        }
         try testing.expectEqualStrings(contents, try tmp.dir.readFileAlloc(io, models.config_rel, a, .limited(1024)));
     }
 }
@@ -210,4 +224,137 @@ test "planText quotes spaces and flagsBuf displays only flags and path basenames
     , plan);
     var buf: [512]u8 = undefined;
     try testing.expectEqualStrings("--port 8082 --drafter Bolt Draft --cache cache.bin --vision", serve.flagsBuf(&buf, cat, m));
+}
+
+fn addCheckpoint(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, config: []const u8) !void {
+    const folder = try std.fmt.allocPrint(a, "models/{s}", .{name});
+    try dir.createDirPath(io, folder);
+    try dir.writeFile(io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/config.json", .{folder}),
+        .data = config,
+    });
+}
+
+test "save adds an unconfigured model with GUI edits and leaves family defaults inferred" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tempRoot(a, tmp.dir);
+    try addCheckpoint(a, tmp.dir, "NewModel", "{\"model_type\":\"qwen4_exp\"}");
+    try tmp.dir.writeFile(io, .{ .sub_path = models.config_rel, .data = "{\"models\":[{\"dir\":\"Missing\",\"port\":8082}]}" });
+
+    const cat = models.load(io, a, root, "engine.exe", null);
+    try testing.expectEqual(1, cat.models.len);
+    try testing.expectEqual(4, cat.models[0].profile.env.len);
+    cat.models[0].profile.port = 9999;
+    cat.models[0].profile.bind_all = true;
+    try models.saveChecked(a, io, cat);
+
+    const saved = try readConfig(a, tmp.dir);
+    const rows = saved.object.get("models").?.array.items;
+    try testing.expectEqual(2, rows.len);
+    try testing.expectEqualStrings("Missing", rows[0].object.get("dir").?.string);
+    const added = rows[1].object;
+    try testing.expectEqual(6, added.count());
+    for ([_][]const u8{ "dir", "port", "parallel", "context", "cache_gib", "bind_all" }) |key| {
+        try testing.expect(added.contains(key));
+    }
+    const reloaded = models.load(io, a, root, "engine.exe", null);
+    try testing.expectEqual(1, reloaded.models.len);
+    try testing.expectEqual(9999, reloaded.models[0].profile.port);
+    try testing.expect(reloaded.models[0].profile.bind_all);
+    try testing.expectEqual(4, reloaded.models[0].profile.env.len);
+}
+
+test "save preserves current config layout and omits an unset bind flag" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tempRoot(a, tmp.dir);
+    try addCheckpoint(a, tmp.dir, "Bolt", "{}");
+
+    const before =
+        \\{
+        \\  "exe": "C:/Engines/tensorfold-native.exe",
+        \\  "models": [
+        \\    {
+        \\      "dir": "models/Bolt",
+        \\      "port": 8082,
+        \\      "parallel": 4,
+        \\      "context": 131072,
+        \\      "cache_gib": 4,
+        \\      "env": {"BOLT_KV": "bf16", "BOLT_DRAFT_Q8": "1", "BOLT_DRAFT": "C:/Projects/TensorFold/models/Nemotron-3.5-Bolt-LiLiCorr", "TENSORFOLD_NO_UPDATE_CHECK": "1"},
+        \\      "extra_args": ["--backend", "cuda"]
+        \\    }
+        \\  ]
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = models.config_rel, .data = before });
+    const cat = models.load(io, a, root, "engine.exe", null);
+    try testing.expectEqual(1, cat.models.len);
+    try models.saveChecked(a, io, cat);
+    try testing.expectEqualStrings(before, try tmp.dir.readFileAlloc(io, models.config_rel, a, .limited(4096)));
+
+    cat.models[0].profile.port = 9999;
+    try models.saveChecked(a, io, cat);
+    var after: [before.len]u8 = undefined;
+    @memcpy(&after, before);
+    const offset = std.mem.indexOf(u8, before, "8082").?;
+    @memcpy(after[offset..][0..4], "9999");
+    try testing.expectEqualStrings(&after, try tmp.dir.readFileAlloc(io, models.config_rel, a, .limited(4096)));
+}
+
+test "save refuses read-only model config" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tempRoot(a, tmp.dir);
+    const data = "{\"models\":[]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = models.config_rel, .data = data });
+    const path = try std.fmt.allocPrint(a, "{s}\\gui\\models.json", .{root});
+    const path_w = try std.unicode.wtf8ToWtf16LeAllocZ(a, path);
+    const attrs = win.GetFileAttributesW(path_w.ptr);
+    try testing.expect(attrs != win.INVALID_FILE_ATTRIBUTES);
+    try testing.expect(win.SetFileAttributesW(path_w.ptr, attrs | win.FILE_ATTRIBUTE_READONLY) != 0);
+    defer _ = win.SetFileAttributesW(path_w.ptr, attrs);
+    var inventory = [_]models.Model{.{ .dir = "NewModel", .name = "NewModel", .family = "", .quant = "", .profile = .{ .port = 9999 } }};
+    const cat: models.Catalog = .{ .root = root, .exe = "engine.exe", .models = &inventory, .warnings = &.{} };
+    try testing.expectError(error.ConfigReadOnly, models.saveChecked(a, io, cat));
+    try testing.expectEqualStrings(data, try tmp.dir.readFileAlloc(io, models.config_rel, a, .limited(1024)));
+}
+
+test "save refuses a linked model config with or without a target" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tempRoot(a, tmp.dir);
+    const path = try std.fmt.allocPrint(a, "{s}\\gui\\models.json", .{root});
+    const path_w = try std.unicode.wtf8ToWtf16LeAllocZ(a, path);
+    const target = std.unicode.utf8ToUtf16LeStringLiteral("target.json");
+    if (win.CreateSymbolicLinkW(path_w.ptr, target, win.SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) == 0) {
+        if (win.GetLastError() == win.ERROR_PRIVILEGE_NOT_HELD) return error.SkipZigTest;
+        return error.CannotCreateTestSymlink;
+    }
+
+    var inventory = [_]models.Model{.{ .dir = "NewModel", .name = "NewModel", .family = "", .quant = "", .profile = .{ .port = 9999 } }};
+    const cat: models.Catalog = .{ .root = root, .exe = "engine.exe", .models = &inventory, .warnings = &.{} };
+    try testing.expectError(error.ConfigReparsePoint, models.saveChecked(a, io, cat));
+    const attrs = win.GetFileAttributesW(path_w.ptr);
+    try testing.expect(attrs != win.INVALID_FILE_ATTRIBUTES and attrs & win.FILE_ATTRIBUTE_REPARSE_POINT != 0);
+    const target_rel = "gui/target.json";
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, target_rel, .{}));
+    const original = "{\"models\":[]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = target_rel, .data = original });
+    try testing.expectError(error.ConfigReparsePoint, models.saveChecked(a, io, cat));
+    try testing.expectEqualStrings(original, try tmp.dir.readFileAlloc(io, target_rel, a, .limited(1024)));
+    try testing.expect(win.GetFileAttributesW(path_w.ptr) & win.FILE_ATTRIBUTE_REPARSE_POINT != 0);
 }
