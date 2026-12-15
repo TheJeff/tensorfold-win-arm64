@@ -336,11 +336,9 @@ pub const App = struct {
             app.snap_ok = false;
             // the server was not our child, so find it by the port it listens on
             // and only terminate it when the image really is tensorfold-native
-            if (tcp.isTensorfoldServer(port)) {
-                if (tcp.stopServer(port)) {
-                    app.setStatus("stopped the external server", theme.pal.text_mute);
-                    return;
-                }
+            if (tcp.stopTensorfoldServer(port)) {
+                app.setStatus("stopped the external server", theme.pal.text_mute);
+                return;
             }
             app.setStatus("detached — that server keeps running", theme.pal.amber);
             return;
