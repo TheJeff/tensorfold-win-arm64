@@ -1,5 +1,6 @@
 const std = @import("std");
 const models = @import("models.zig");
+const serve = @import("serve.zig");
 const util = @import("util.zig");
 
 const testing = std.testing;
@@ -132,4 +133,81 @@ test "save leaves malformed or unexpected config untouched" {
         models.save(a, io, cat);
         try testing.expectEqualStrings(contents, try tmp.dir.readFileAlloc(io, models.config_rel, a, .limited(1024)));
     }
+}
+
+test "buildArgv uses the model executable and expands the serve template" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const cat: models.Catalog = .{
+        .root = "C:/Tensor Fold",
+        .exe = "engine.exe",
+        .models = &.{},
+        .warnings = &.{},
+        .serve_argv = &.{
+            "serve",                                   "{dir}",        "--name",    "{name}",       "--host={host}",
+            "{port}:{parallel}:{context}:{cache_gib}", "{root}/files", "{unknown}", "{extra_args}",
+        },
+    };
+    var m: models.Model = .{
+        .dir = "C:\\Models\\Bolt",
+        .name = "Bolt Display",
+        .family = "",
+        .quant = "",
+        .exe = "C:/special engine.exe",
+        .profile = .{
+            .name = "bolt-id",
+            .port = 9090,
+            .parallel = 3,
+            .context = 65536,
+            .cache_gib = 2,
+            .bind_all = true,
+            .extra_args = &.{ "--vision", "--path", "D:/My Files/vision.bin" },
+        },
+    };
+
+    const argv = try serve.buildArgv(arena.allocator(), cat, m);
+    const expected = [_][]const u8{
+        "C:/special engine.exe", "serve",                  "C:\\Models\\Bolt",     "--name",    "bolt-id",
+        "--host=0.0.0.0",        "9090:3:65536:2",         "C:/Tensor Fold/files", "{unknown}", "--vision",
+        "--path",                "D:/My Files/vision.bin",
+    };
+    try testing.expectEqual(expected.len, argv.len);
+    for (expected, argv) |want, got| try testing.expectEqualStrings(want, got);
+
+    m.exe = "";
+    m.profile.argv = &.{ "serve", "--host", "{host}", "{extra_args}" };
+    m.profile.extra_args = &.{};
+    m.profile.bind_all = false;
+    const override = try serve.buildArgv(arena.allocator(), cat, m);
+    try testing.expectEqual(4, override.len);
+    try testing.expectEqualStrings("engine.exe", override[0]);
+    try testing.expectEqualStrings("--host", override[2]);
+    try testing.expectEqualStrings("127.0.0.1", override[3]);
+}
+
+test "planText quotes spaces and flagsBuf displays only flags and path basenames" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const cat: models.Catalog = .{
+        .root = "C:/Tensor Fold",
+        .exe = "C:/Tensor Fold/engine.exe",
+        .models = &.{},
+        .warnings = &.{},
+        .serve_argv = &.{ "serve", "{dir}", "--name", "{name}", "--port", "{port}", "{extra_args}" },
+    };
+    const m: models.Model = .{
+        .dir = "C:\\My Models\\Bolt",
+        .name = "Bolt Display",
+        .family = "",
+        .quant = "",
+        .profile = .{
+            .extra_args = &.{ "--drafter", "D:\\Models\\Bolt Draft", "--cache", "C:/Store/cache.bin", "--vision" },
+        },
+    };
+    const plan = try serve.planText(arena.allocator(), cat, m);
+    try testing.expectEqualStrings(
+        \\"C:/Tensor Fold/engine.exe" serve "C:\My Models\Bolt" --name "Bolt Display" --port 8082 --drafter "D:\Models\Bolt Draft" --cache C:/Store/cache.bin --vision
+    , plan);
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualStrings("--port 8082 --drafter Bolt Draft --cache cache.bin --vision", serve.flagsBuf(&buf, cat, m));
 }
