@@ -124,6 +124,8 @@ pub const App = struct {
     snap_strings: stats.Strings = .{},
     snap: stats.Snapshot = .{},
     snap_ok: bool = false,
+    last_result_ms: i64 = 0,
+    last_stall_count_ms: ?i64 = null,
     last_sample_ms: i64 = 0,
     parent_env: *const std.process.Environ.Map,
     log_buf: [16 << 10]u8 = undefined,
@@ -272,6 +274,7 @@ pub const App = struct {
     fn endPolling(app: *App) void {
         if (app.poller) |worker| worker.stop();
         app.poller = null;
+        app.last_stall_count_ms = null;
         app.snap = .{};
         app.snap_ok = false;
     }
@@ -299,6 +302,7 @@ pub const App = struct {
         app.attached_port = port;
         app.attach_failures = 0;
         app.attached_since_ms = util.nowMs(app.io);
+        app.last_result_ms = app.attached_since_ms;
         for (app.cat.models, 0..) |m, i| if (m.profile.port == port) {
             app.selected = i;
         };
@@ -384,6 +388,7 @@ pub const App = struct {
         };
         app.poller = worker;
         app.server = server;
+        app.last_result_ms = server.started_ms;
         app.log_path = server.log_path;
         app.history.clear();
         app.setStatus("loading checkpoint — watch the log below", theme.pal.amber);
@@ -434,12 +439,48 @@ pub const App = struct {
         app.setStatus("model folder rescanned", theme.pal.text_mute);
     }
 
+    fn missedAttachment(app: *App) void {
+        app.attach_failures += 1;
+        if (app.attach_failures > 5) {
+            app.attached_port = null;
+            app.endPolling();
+            app.history.clear();
+            app.setStatus("external server went away — detached", theme.pal.text_mute);
+        }
+    }
+
+    /// A blocked fetch never publishes a failed result. Keep the child alive
+    /// for recovery, but give a stalled attachment the usual detach policy.
+    fn checkStall(app: *App, now: i64) void {
+        const silence = now - app.last_result_ms;
+        if (silence <= 5000) return;
+        app.snap_ok = false;
+        var buf: [64]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "no reply for {d} s", .{@divTrunc(silence, 1000)}) catch "no reply";
+        app.setStatus(msg, theme.pal.amber);
+        if (app.attached_port != null) {
+            // --shot ticks four times a second. Charge at most one missed
+            // poll per second, independent of how often the UI drains it.
+            if (app.last_stall_count_ms) |last| {
+                if (now - last < 1000) return;
+            }
+            app.last_stall_count_ms = now;
+            app.missedAttachment();
+        }
+    }
+
     /// One-second housekeeping: process liveness, completed polls, log tail.
     pub fn tick(app: *App) void {
         _ = app.frame.reset(.retain_capacity);
         const now = util.nowMs(app.io);
         const result = if (app.poller) |worker| worker.take(&app.snap_strings, 0) else null;
-        if (result) |snap| app.snap = snap;
+        if (result) |snap| {
+            app.snap = snap;
+            app.last_result_ms = now;
+            app.last_stall_count_ms = null;
+        } else if (app.attached_port != null or (app.server != null and app.server.?.state == .serving)) {
+            app.checkStall(now);
+        }
         if (app.server) |*s| {
             if (serve.exited(s)) {
                 if (s.state == .loading) {
@@ -495,15 +536,8 @@ pub const App = struct {
                 app.setStatus(st, theme.pal.cyan);
             } else {
                 app.snap_ok = false;
-                app.attach_failures += 1;
-                if (app.attach_failures > 5) {
-                    app.attached_port = null;
-                    app.endPolling();
-                    app.history.clear();
-                    app.setStatus("external server went away — detached", theme.pal.text_mute);
-                } else {
-                    app.setStatus("external server not answering", theme.pal.amber);
-                }
+                app.setStatus("external server not answering", theme.pal.amber);
+                app.missedAttachment();
             }
             app.log_len = 0;
         }
@@ -531,6 +565,7 @@ pub const App = struct {
 
     /// True while the drawn values are still easing toward the sampled ones.
     pub fn animating(app: *const App) bool {
+        if (!app.snap_ok and !app.demo) return false;
         if (@abs(app.anim_decode - app.snap.decode_tps) > 0.3) return true;
         if (@abs(app.anim_prefill - app.snap.prefill_tps) > 1.0) return true;
         if (app.snap.fill_prompt != null) return true;
@@ -901,13 +936,13 @@ pub const App = struct {
         // live server.
         const state_text = if (app.attached_port != null) "ATTACHED" else if (app.server) |s| switch (s.state) {
             .loading => "LOADING",
-            .serving => "SERVING",
+            .serving => if (app.snap_ok) "SERVING" else "NO REPLY",
             .failed => "FAILED",
             else => "IDLE",
         } else "IDLE";
-        const state_color = if (app.attached_port != null) theme.pal.cyan else if (app.server) |s| switch (s.state) {
+        const state_color = if (app.attached_port != null) (if (app.snap_ok) theme.pal.cyan else theme.pal.amber) else if (app.server) |s| switch (s.state) {
             .loading => theme.pal.amber,
-            .serving => theme.pal.green,
+            .serving => if (app.snap_ok) theme.pal.green else theme.pal.amber,
             .failed => theme.pal.red,
             else => theme.pal.text_mute,
         } else theme.pal.text_mute;
@@ -934,7 +969,7 @@ pub const App = struct {
         var left_x: f32 = 46 + wordmark_w + 18 + p.textWidth("CONTROL · N1X", .ui_label, 2) + 18;
         {
             const built = app.engine_version;
-            const running = if (app.snap.healthy and app.snap.version.len > 0) app.snap.version else "";
+            const running = if ((app.demo or app.snap_ok) and app.snap.healthy and app.snap.version.len > 0) app.snap.version else "";
             const mismatch = running.len > 0 and built.len > 0 and !std.mem.eql(u8, running, built);
             var vbuf: [96]u8 = undefined;
             const vtext: []const u8 = if (mismatch)
@@ -1216,8 +1251,8 @@ pub const App = struct {
         // idle draws nothing: the state already appears once, in the log's empty state
 
         // ---- telemetry -----------------------------------------------------
-        const snap = app.snap;
         const live = app.demo or (app.snap_ok and (app.server != null or app.attached_port != null));
+        const snap = if (live) app.snap else stats.Snapshot{};
 
         // gauge
         p.panel(356, 62, 430, 332, 14, theme.pal.panel_hi, theme.pal.panel_sunk, theme.pal.line, if (live) theme.pal.violet else null);
@@ -1232,7 +1267,7 @@ pub const App = struct {
         p.glow(gx, gy, 130, 130, if (live) theme.pal.violet else theme.pal.line_hi, if (live) 26 else 12);
         p.arc(gx, gy, gr, 16, 135, 270, theme.alpha(theme.pal.mark_core, 14));
         const frac: f32 = @floatCast(std.math.clamp(app.anim_decode / max_rate, 0.0, 1.0));
-        if (frac > 0.002) {
+        if (live and frac > 0.002) {
             p.arcGradient(gx, gy, gr, 16, 135, 270 * frac, theme.pal.violet, theme.accentFor(app.anim_decode));
             // tip
             const tip_a = (135.0 + 270.0 * frac) * std.math.pi / 180.0;
@@ -1559,6 +1594,11 @@ pub const App = struct {
         if (app.settings_open) app.paintSettings(p);
     }
 
+    fn modelAccent(app: *const App, serving: bool) theme.Color {
+        if (!serving) return theme.pal.violet;
+        return if (app.snap_ok) theme.pal.green else theme.pal.amber;
+    }
+
     /// The closed model selector: current model, its status dot, port, and a chevron.
     /// One compact bar replaces the per-model card list the rail used to draw.
     fn paintSelectorBar(app: *App, p: *gfx.Paint) void {
@@ -1568,7 +1608,7 @@ pub const App = struct {
         p.panel(bar_r.x, bar_r.y, bar_r.w, bar_r.h, 10, if (hot) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (hot) theme.pal.line_hi else theme.pal.line, null);
         const serving = if (app.servingIndex()) |si| si == app.selected else false;
         const loading = serving and app.server != null and app.server.?.state == .loading;
-        const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
+        const accent = app.modelAccent(serving);
         p.fillCircle(bar_r.x + 16, bar_r.y + bar_r.h / 2, 4, accent);
         if (loading) p.glow(bar_r.x + 16, bar_r.y + bar_r.h / 2, 12, 12, theme.pal.amber, 90);
         // The port and the chevron own the right end; the name is fitted to what is
@@ -1594,7 +1634,7 @@ pub const App = struct {
         const selected = true;
         const serving = if (app.servingIndex()) |si| si == i else false;
         const loading = serving and app.server != null and app.server.?.state == .loading;
-        const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
+        const accent = app.modelAccent(serving);
         const border = if (selected) theme.alpha(accent, 200) else theme.pal.line;
         p.panel(c.x, c.y, c.w, c.h, 10, if (selected) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, border, if (selected) accent else null);
 
@@ -1661,8 +1701,7 @@ pub const App = struct {
         for (app.cat.models, 0..) |m, i| {
             const r = menuRowRect(i);
             const serving = if (app.servingIndex()) |si| si == i else false;
-            const loading = serving and app.server != null and app.server.?.state == .loading;
-            const accent = if (loading) theme.pal.amber else if (serving) theme.pal.green else theme.pal.violet;
+            const accent = app.modelAccent(serving);
             const sel = app.selected == i;
             const hot = app.hover == .select_model and app.hover_index == i;
             p.panel(r.x, r.y, r.w, r.h, 8, if (sel or hot) theme.pal.panel_hi else theme.pal.panel, theme.pal.panel_sunk, if (sel) theme.alpha(accent, 200) else if (hot) theme.pal.line_hi else theme.pal.line, if (sel) accent else null);
@@ -1755,4 +1794,42 @@ test "a live child can become healthy after the five-minute warning" {
     try std.testing.expectEqual(serve.State.serving, app.server.?.state);
     try std.testing.expect(app.snap_ok);
     try std.testing.expectEqual(theme.pal.green, app.status_color);
+
+    app.last_result_ms -= 6000;
+    app.tick();
+    try std.testing.expect(!app.snap_ok);
+    try std.testing.expectEqual(theme.pal.amber, app.status_color);
+    try std.testing.expect(std.mem.startsWith(u8, app.status_buf[0..app.status_len], "no reply for "));
+    try std.testing.expectEqual(serve.State.serving, app.server.?.state);
+    mailbox.latest = .{ .ok = true, .healthy = true };
+    app.tick();
+    try std.testing.expect(app.snap_ok);
+    try std.testing.expectEqual(theme.pal.green, app.status_color);
+}
+
+test "a stalled attachment counts missed seconds rather than timer ticks" {
+    var app: App = .{
+        .gpa = std.testing.allocator,
+        .io = std.testing.io,
+        .cat = undefined,
+        .parent_env = undefined,
+        .cat_arena = undefined,
+        .serve_arena = undefined,
+        .frame = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .attached_port = 1234,
+        .snap_ok = true,
+        .last_result_ms = 1000,
+    };
+    defer app.frame.deinit();
+    app.checkStall(6000);
+    try std.testing.expect(app.snap_ok);
+    app.checkStall(7000);
+    try std.testing.expect(!app.snap_ok);
+    try std.testing.expectEqualStrings("no reply for 6 s", app.status_buf[0..app.status_len]);
+    var now: i64 = 7250;
+    while (now < 12000) : (now += 250) app.checkStall(now);
+    try std.testing.expectEqual(@as(u32, 5), app.attach_failures);
+    try std.testing.expect(app.attached_port != null);
+    app.checkStall(12000);
+    try std.testing.expect(app.attached_port == null);
 }
