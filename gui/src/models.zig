@@ -152,22 +152,34 @@ fn loadServeArgv(
 
 /// First run writes the template next to models.json so there is something to edit.
 /// It never overwrites: a malformed serve.json must stay on disk to be read and fixed.
-fn writeServeDefaults(a: std.mem.Allocator, io: std.Io, root: []const u8) void {
+fn writeServeDefaults(io: std.Io, root: []const u8) void {
     var dir = std.Io.Dir.openDirAbsolute(io, root, .{}) catch return;
     defer dir.close(io);
     if (dir.statFile(io, serve_rel, .{})) |_| {
-        return; // present, valid or not -- the user's file is theirs
-    } else |_| {}
-    var out: std.Io.Writer.Allocating = .init(a);
-    const wr = &out.writer;
-    wr.writeAll("{\n  \"argv\": [\n") catch return;
-    for (default_argv, 0..) |t, i| {
-        wr.print("    \"{s}\"{s}\n", .{ t, if (i + 1 < default_argv.len) "," else "" }) catch return;
+        return;
+    } else |err| {
+        if (err != error.FileNotFound) return;
     }
-    wr.writeAll("  ]\n}\n") catch return;
-    dir.writeFile(io, .{ .sub_path = serve_rel, .data = out.written() }) catch {};
+    writeJsonAtomic(io, dir, serve_rel, .{ .argv = default_argv }, false) catch {};
 }
 
+fn writeJsonAtomic(io: std.Io, dir: std.Io.Dir, path: []const u8, value: anytype, replace: bool) !void {
+    // The temporary file lives beside the destination. Flush it before publishing
+    // so an interrupted write leaves the old config intact.
+    var tmp = try dir.createFileAtomic(io, path, .{ .replace = replace });
+    defer tmp.deinit(io);
+    var buf: [4096]u8 = undefined;
+    var writer = tmp.file.writerStreaming(io, &buf);
+    try std.json.Stringify.value(value, .{ .whitespace = .indent_2 }, &writer.interface);
+    try writer.interface.writeByte('\n');
+    try writer.interface.flush();
+    try tmp.file.sync(io);
+    if (replace) {
+        try tmp.replace(io);
+    } else {
+        try tmp.link(io);
+    }
+}
 
 fn readJson(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8) ?std.json.Value {
     const text = dir.readFileAlloc(io, name, a, .limited(64 << 20)) catch return null;
@@ -279,6 +291,27 @@ fn commonPrefixLen(a: []const u8, b: []const u8) usize {
     return i;
 }
 
+/// Absolute config paths must agree all the way back to the drive or share.
+/// Relative paths may refer to a model by its final folder name.
+fn matchesDir(model_dir: []const u8, config_dir: []const u8) bool {
+    const eql = std.os.windows.eqlIgnoreCaseWtf8;
+    if (std.fs.path.isAbsoluteWindows(config_dir)) {
+        const path = std.fs.path;
+        if (path.getWin32PathType(u8, model_dir) != path.getWin32PathType(u8, config_dir)) return false;
+        // Treat both slash styles alike, including repeated separators from a root
+        // that already ends in a slash when the scanner appends "/models".
+        var model_parts = std.mem.tokenizeAny(u8, model_dir, "/\\");
+        var config_parts = std.mem.tokenizeAny(u8, config_dir, "/\\");
+        while (model_parts.next()) |part| {
+            if (!eql(part, config_parts.next() orelse return false)) return false;
+        }
+        return config_parts.next() == null;
+    }
+
+    const base = std.fs.path.basenameWindows(config_dir);
+    return base.len != 0 and eql(std.fs.path.basenameWindows(model_dir), base);
+}
+
 /// Reads gui/models.json profiles into the scanned catalog. Missing entries keep defaults.
 fn applyConfig(a: std.mem.Allocator, io: std.Io, root: []const u8, models: []Model) void {
     var dir = std.Io.Dir.openDirAbsolute(io, root, .{}) catch return;
@@ -290,7 +323,7 @@ fn applyConfig(a: std.mem.Allocator, io: std.Io, root: []const u8, models: []Mod
             for (arr.items) |item| {
                 const dir_name = strOf(objGet(item, "dir"));
                 for (models) |*m| {
-                    if (!std.mem.endsWith(u8, m.dir, dir_name)) continue;
+                    if (!matchesDir(m.dir, dir_name)) continue;
                     if (objGet(item, "port")) |v| if (v == .integer) {
                         m.profile.port = @intCast(@max(1, @min(65535, v.integer)));
                     };
@@ -364,61 +397,75 @@ fn applyConfig(a: std.mem.Allocator, io: std.Io, root: []const u8, models: []Mod
 }
 
 pub fn save(a: std.mem.Allocator, io: std.Io, cat: Catalog) void {
-    var out: std.Io.Writer.Allocating = .init(a);
-    const w = &out.writer;
-    w.print("{{\n  \"exe\": \"{s}\",\n  \"models\": [\n", .{cat.exe}) catch return;
-    for (cat.models, 0..) |m, i| {
-        w.print("    {{\n      \"dir\": \"{s}\",\n      \"port\": {d},\n      \"parallel\": {d},\n      \"context\": {d},\n      \"cache_gib\": {d},\n", .{ m.dir, m.profile.port, m.profile.parallel, m.profile.context, m.profile.cache_gib }) catch return;
-        if (m.profile.bind_all) w.print("      \"bind_all\": true,\n", .{}) catch return;
-        // Round-trip the served id: without this a Save silently reverts the row to
-        // the display name, and the next load serves the spaced id again.
-        if (m.profile.name.len > 0) w.print("      \"name\": \"{s}\",\n", .{m.profile.name}) catch return;
-        // Round-trip the per-model engine pin, or a Save silently strips it and the
-        // next launch uses the catalog exe (the same drift class argv guards against).
-        if (m.exe.len > 0) w.print("      \"exe\": \"{s}\",\n", .{m.exe}) catch return;
-        if (m.drafter.len > 0) w.print("      \"drafter\": \"{s}\",\n", .{m.drafter}) catch return;
-        w.print("      \"env\": {{", .{}) catch return;
-        for (m.profile.env, 0..) |e, j| {
-            w.print("{s}\"{s}\": \"{s}\"", .{ if (j == 0) "" else ", ", e.key, e.value }) catch return;
-        }
-        w.print("}},\n      \"extra_args\": [", .{}) catch return;
-        for (m.profile.extra_args, 0..) |x, j| {
-            w.print("{s}\"{s}\"", .{ if (j == 0) "" else ", ", x }) catch return;
-        }
-        w.print("]", .{}) catch return;
-        // Round-trip it: the GUI rewrites models.json on save, and dropping argv here
-        // would silently delete a per-model command the moment anyone clicked Save.
-        if (m.profile.argv.len > 0) {
-            w.print(",\n      \"argv\": [", .{}) catch return;
-            for (m.profile.argv, 0..) |x, j| {
-                w.print("{s}\"{s}\"", .{ if (j == 0) "" else ", ", x }) catch return;
-            }
-            w.print("]", .{}) catch return;
-        }
-        w.print("\n    }}{s}\n", .{if (i + 1 < cat.models.len) "," else ""}) catch return;
-    }
-    w.print("  ]\n}}\n", .{}) catch return;
-    var dir = std.Io.Dir.openDirAbsolute(io, cat.root, .{}) catch return;
+    // The GUI passes its catalog arena. Use separate scratch storage so each edit
+    // releases the copy of the JSON immediately instead of retaining it until rescan.
+    _ = a;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const alloc = scratch.allocator();
+
+    const dir = std.Io.Dir.openDirAbsolute(io, cat.root, .{}) catch return;
     defer dir.close(io);
-    dir.writeFile(io, .{ .sub_path = config_rel, .data = out.written() }) catch {};
+    const text = dir.readFileAlloc(io, config_rel, alloc, .limited(64 << 20)) catch |err| {
+        if (err == error.FileNotFound) writeDefaults(alloc, io, cat.root, cat.exe, cat.models);
+        return;
+    };
+    // Keep unknown numbers verbatim, including values that a float would round.
+    var cfg = std.json.parseFromSliceLeaky(std.json.Value, alloc, text, .{ .parse_numbers = false }) catch return;
+    if (cfg != .object) return;
+    const list = cfg.object.getPtr("models") orelse return;
+    if (list.* != .array) return;
+    var matched = false;
+    for (list.array.items) |*item| {
+        const dir_name = strOf(objGet(item.*, "dir"));
+        for (cat.models) |m| {
+            if (!matchesDir(m.dir, dir_name)) continue;
+            putEditableFields(alloc, &item.object, m.profile) catch return;
+            matched = true;
+            break;
+        }
+    }
+    if (matched) writeJsonAtomic(io, dir, config_rel, cfg, true) catch {};
 }
-fn writeDefaults(a: std.mem.Allocator, io: std.Io, root: []const u8, exe: []const u8, models: []Model) void {
-    var out: std.Io.Writer.Allocating = .init(a);
-    const w = &out.writer;
-    w.print("{{\n  \"exe\": \"{s}\",\n  \"models\": [\n", .{exe}) catch return;
-    for (models, 0..) |m, i| {
-        w.print("    {{\n      \"dir\": \"{s}\",\n      \"port\": {d},\n      \"parallel\": {d},\n      \"context\": {d},\n      \"cache_gib\": {d},\n", .{ m.dir, m.profile.port, m.profile.parallel, m.profile.context, m.profile.cache_gib }) catch return;
-        if (m.drafter.len > 0) w.print("      \"drafter\": \"{s}\",\n", .{m.drafter}) catch return;
-        w.print("      \"env\": {{", .{}) catch return;
-        for (m.profile.env, 0..) |e, j| {
-            w.print("{s}\"{s}\": \"{s}\"", .{ if (j == 0) "" else ", ", e.key, e.value }) catch return;
-        }
-        w.print("}},\n      \"extra_args\": []\n    }}{s}\n", .{if (i + 1 < models.len) "," else ""}) catch return;
+
+fn putEditableFields(a: std.mem.Allocator, row: *std.json.ObjectMap, profile: Profile) !void {
+    try row.put(a, "port", .{ .integer = profile.port });
+    try row.put(a, "parallel", .{ .integer = profile.parallel });
+    try row.put(a, "context", .{ .integer = profile.context });
+    try row.put(a, "cache_gib", .{ .integer = profile.cache_gib });
+    try row.put(a, "bind_all", .{ .bool = profile.bind_all });
+}
+
+fn jsonStrings(a: std.mem.Allocator, strings: []const []const u8) !std.json.Value {
+    var values = try std.json.Array.initCapacity(a, strings.len);
+    for (strings) |s| values.appendAssumeCapacity(.{ .string = s });
+    return .{ .array = values };
+}
+
+fn defaultRows(a: std.mem.Allocator, models: []const Model) !std.json.Value {
+    var rows = try std.json.Array.initCapacity(a, models.len);
+    for (models) |m| {
+        var row: std.json.ObjectMap = .{};
+        try row.put(a, "dir", .{ .string = m.dir });
+        try putEditableFields(a, &row, m.profile);
+        if (m.profile.name.len != 0) try row.put(a, "name", .{ .string = m.profile.name });
+        if (m.exe.len != 0) try row.put(a, "exe", .{ .string = m.exe });
+        if (m.drafter.len != 0) try row.put(a, "drafter", .{ .string = m.drafter });
+        var env: std.json.ObjectMap = .{};
+        for (m.profile.env) |e| try env.put(a, e.key, .{ .string = e.value });
+        try row.put(a, "env", .{ .object = env });
+        try row.put(a, "extra_args", try jsonStrings(a, m.profile.extra_args));
+        if (m.profile.argv.len != 0) try row.put(a, "argv", try jsonStrings(a, m.profile.argv));
+        rows.appendAssumeCapacity(.{ .object = row });
     }
-    w.print("  ]\n}}\n", .{}) catch return;
-    var dir = std.Io.Dir.openDirAbsolute(io, root, .{}) catch return;
+    return .{ .array = rows };
+}
+
+fn writeDefaults(a: std.mem.Allocator, io: std.Io, root: []const u8, exe: []const u8, models: []Model) void {
+    const dir = std.Io.Dir.openDirAbsolute(io, root, .{}) catch return;
     defer dir.close(io);
-    dir.writeFile(io, .{ .sub_path = config_rel, .data = out.written() }) catch {};
+    const rows = defaultRows(a, models) catch return;
+    writeJsonAtomic(io, dir, config_rel, .{ .exe = exe, .models = rows }, false) catch {};
 }
 
 pub fn load(io: std.Io, a: std.mem.Allocator, root: []const u8, exe: []const u8, opt_env: ?*const std.process.Environ.Map) Catalog {
@@ -535,16 +582,16 @@ pub fn load(io: std.Io, a: std.mem.Allocator, root: []const u8, exe: []const u8,
         }
     }
 
-    const cfg_exists = blk: {
+    const cfg_missing = blk: {
         var d = std.Io.Dir.openDirAbsolute(io, root, .{}) catch break :blk false;
         defer d.close(io);
-        _ = d.statFile(io, config_rel, .{}) catch break :blk false;
-        break :blk true;
+        _ = d.statFile(io, config_rel, .{}) catch |err| break :blk err == error.FileNotFound;
+        break :blk false;
     };
-    if (!cfg_exists) writeDefaults(a, io, root, exe, models.items);
+    if (cfg_missing) writeDefaults(a, io, root, exe, models.items);
 
     const tmpl = loadServeArgv(a, io, root, opt_env);
-    if (std.mem.eql(u8, tmpl.src, "(built-in default)")) writeServeDefaults(a, io, root);
+    if (std.mem.eql(u8, tmpl.src, "(built-in default)")) writeServeDefaults(io, root);
 
     return .{
         .exe = exe,
