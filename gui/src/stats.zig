@@ -56,9 +56,12 @@ pub const Strings = struct {
 /// One mailbox per attachment/load, even when the next server uses the same
 /// port. Zig 0.17 Client.fetch has no connect/read deadline (connectTcpOptions
 /// doesn't forward timeout either). A stalled worker owns everything it uses
-/// and frees itself on return, so switching targets and closing never join it.
+/// until it returns, so switching targets and closing never join it.
 pub const Poller = struct {
     port: u16,
+    // The UI and worker each keep the lock storage alive until their own
+    // ReleaseSRWLockExclusive call has returned, even if the other side exits.
+    refs: std.atomic.Value(u32) = .init(2),
     lock: win.SRWLOCK = .{},
     changed: win.CONDITION_VARIABLE = .{},
     stopped: bool = false,
@@ -74,7 +77,12 @@ pub const Poller = struct {
         return self;
     }
 
+    fn release(self: *Poller) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) std.heap.page_allocator.destroy(self);
+    }
+
     pub fn stop(self: *Poller) void {
+        defer self.release();
         win.AcquireSRWLockExclusive(&self.lock);
         defer win.ReleaseSRWLockExclusive(&self.lock);
         self.stopped = true;
@@ -96,7 +104,7 @@ pub const Poller = struct {
 
     fn run(self: *Poller) void {
         const a = std.heap.page_allocator;
-        defer a.destroy(self);
+        defer self.release();
         var threaded = std.Io.Threaded.init(a, .{});
         defer threaded.deinit();
         var client: std.http.Client = .{ .allocator = a, .io = threaded.io() };
@@ -122,6 +130,21 @@ pub const Poller = struct {
         }
     }
 };
+
+test "poller storage survives until both owners release it" {
+    const worker = try std.heap.page_allocator.create(Poller);
+    worker.* = .{ .port = 0 };
+    worker.stop();
+    try std.testing.expectEqual(@as(u32, 1), worker.refs.load(.acquire));
+    try std.testing.expect(worker.stopped);
+    worker.release();
+
+    const ui = try std.heap.page_allocator.create(Poller);
+    ui.* = .{ .port = 0 };
+    ui.release();
+    try std.testing.expectEqual(@as(u32, 1), ui.refs.load(.acquire));
+    ui.stop();
+}
 
 test "taking a poll isolates strings and consumes the result once" {
     var mailbox: Poller = .{ .port = 0 };
